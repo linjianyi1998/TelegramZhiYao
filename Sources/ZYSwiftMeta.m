@@ -1,32 +1,26 @@
 // ZYSwiftMeta.m
 //
-// 背景（v1.0.5 实测结论）：
-//   · Telegram 13.2（iOS 16.4.1 版）被拆成多个动态框架：
-//     Telegram（96KB 壳）、MtProtoKitFramework、SwiftSignalKitFramework、PostboxFramework、
-//     TelegramCoreFramework（12MB）、TelegramUIFramework（103MB）……
-//     AccountContextImpl : AccountContext 一致性位于其中一个框架（通常 TelegramUIFramework）。
+// 背景（实测结论）：
+//   · Telegram 13.2（iOS 16.4.1 版）是多框架结构：Telegram（96KB 壳）、MtProtoKitFramework、
+//     SwiftSignalKitFramework、PostboxFramework、TelegramCoreFramework、TelegramUIFramework（103MB）。
 //   · 主程序导出表已剥离（符号总数 0），只能靠 Swift 元数据定位。
-//   · Swift ABI 的 ContextDescriptorKind（新版）：Module=0, Extension=1, Anonymous=2,
-//     Protocol=3, OpaqueType=4, Type_First=16, Class=16, Struct=17, Enum=18。
-//     ⚠ 类描述符的 kind 是 16，不是 4（v1.0.4 就错在这里）。
+//   · Swift ABI：ContextDescriptorKind = Module 0, Extension 1, Anonymous 2, Protocol 3,
+//     OpaqueType 4, Type_First 16, Class 16, Struct 17, Enum 18。
+//   · 相对指针：base + offset（wrapping）；`RelativeIndirectablePointer` 的**最低位**是间接标记：
+//       addr = base + (raw & ~1)；若 raw & 1 → 再从 addr 处读出真正的指针。
+//     一致性记录里的 Protocol / TypeRef 字段可能是这种可间接指针，v1.0.5 直接按相对指针解析会失败。
 //
-// 定位 + 接管流程（逐框架扫描，命中即止）：
-//   1. 收集框架可读段（LC_SEGMENT_64，跳过 __PAGEZERO/__LINKEDIT）；
-//   2. 路径 A：若存在 __swift5_proto 段，按其 4 字节相对偏移遍历一致性记录，
-//      用 Protocol/Type 名称匹配 AccountContext : AccountContextImpl；
-//      路径 B：字节扫描（不依赖段名）——
-//        a. 扫 "AccountContextImpl\0" 字符串；
-//        b. 扫 4 字节对齐位置，flags&0x1F==16(Class) 且 +8 相对指针指向该字符串 → 类描述符；
-//        c. 扫 4 字节对齐位置，pos+*(int32*)pos==类描述符地址 → 一致性记录的 TypeRef 字段，
-//           record=pos-4；验证 +0 指向 kind=3 且名为 AccountContext 的协议描述符，
-//           flags bits[5:3]==0（直接类型），+8 指向 witness 表，+16 为要求数；
-//   3. 读 witness 表：word[0]=一致性描述符指针，word[1+i]=第 i 个 requirement 的 witness；
-//   4. 遍历槽位找 `ldrb w0,[x0,#imm]; ret`（0x39400000 模板，Wt=w0/Rn=x0，紧跟 0xD65F03C0），
-//      协议 Bool 属性只有 isPremium / isFrozen（immediateHasOngoingCall 是闭包计算属性，不命中），
-//      取字段偏移最小者（源码中 isPremium 声明在前）；
-//   5. 不改 witness 表（避开 PAC 兼容问题），把 getter 入口第一条指令原地改写为
-//      `mov w0,#1`（0x52800020），原 ret 不变 → 函数变成 `mov w0,#1; ret`，所有调用方都返回 true；
-//      关闭开关时写回原指令；4 字节写入不覆盖相邻函数，只改内存，重启 Telegram 自动复原。
+// 一致性记录布局（ProtocolConformanceDescriptor）：
+//     +0  Protocol            可间接相对指针 -> ProtocolDescriptor(kind=3)
+//     +4  TypeRef             可间接相对指针 -> Nominal Type ContextDescriptor
+//     +8  WitnessTablePattern 直接相对指针   -> WitnessTable（word[0]=一致性描述符，word[1+i]=requirement i）
+//     +12 Flags               bits[5:3]=TypeReferenceKind（0=直接类型描述符）
+//   ProtocolDescriptor：Flags@0, Parent@4, Name@8(相对), NumRequirementsInSignature@12,
+//                       NumRequirements@16, AssociatedTypeNames@20。
+//
+// 接管方式：不动 witness 表（避开 arm64e PAC 兼容问题），把 isPremium getter 入口第一条指令原地
+// 改写为 `mov w0,#1`（0x52800020），原 `ret` 不变 → 函数变成 `mov w0,#1; ret`；
+// 关闭开关时写回原指令；4 字节写入不覆盖相邻函数，只改内存，重启 Telegram 自动复原。
 
 #import "ZYSwiftMeta.h"
 #import "ZYCommon.h"
@@ -152,6 +146,26 @@ static BOOL ZYAddrReadable(const uint8_t *p, size_t minLen) {
     return v >= (uintptr_t)regionStart && (uintptr_t)(regionEnd - v) >= (uintptr_t)minLen;
 }
 
+// 直接相对指针：base + offset
+static const uint8_t *ZYResolveDirect(const uint8_t *field) {
+    return field + ZYMetaReadS32(field);
+}
+
+// 可间接相对指针：base + (raw & ~1)；raw & 1 时从该地址再读出一个指针
+static const uint8_t *ZYResolveIndirectable(const uint8_t *field) {
+    int32_t raw = ZYMetaReadS32(field);
+    const uint8_t *addr = field + (raw & ~(int32_t)1);
+    if ((raw & 1) != 0) {
+        if (!ZYAddrReadable(addr, sizeof(uintptr_t))) {
+            return NULL;
+        }
+        const uint8_t *indirect = NULL;
+        memcpy(&indirect, addr, sizeof(indirect));
+        return indirect;
+    }
+    return addr;
+}
+
 // 为任意已加载镜像构造段表
 static BOOL ZYCollectSegmentsForHeader(const struct mach_header_64 *mh, ZYMetaImage *img) {
     memset(img, 0, sizeof(*img));
@@ -268,7 +282,7 @@ static const char *ZYDescriptorName(const uint8_t *desc, uint32_t requiredKind) 
         return NULL;
     }
     const uint8_t *nameField = desc + 8;
-    const uint8_t *namePtr = nameField + ZYMetaReadS32(nameField);
+    const uint8_t *namePtr = ZYResolveDirect(nameField);
     if (!ZYAddrReadable(namePtr, 1)) {
         return NULL;
     }
@@ -297,7 +311,7 @@ static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint3
             return;
         }
         const uint8_t *nameField = pos + 8;
-        const uint8_t *namePtr = nameField + ZYMetaReadS32(nameField);
+        const uint8_t *namePtr = ZYResolveDirect(nameField);
         for (int i = 0; i < strCount; i++) {
             if (namePtr != strPtr[i]) {
                 continue;
@@ -319,7 +333,7 @@ static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint3
     return found;
 }
 
-// 在全部段内找「相对指针指向 target」的 4 字节对齐位置（pos + *(int32*)pos == target）
+// 在全部段内找「相对指针（直接或可间接低位）指向 target」的 4 字节对齐位置
 static int ZYFindRelativePointersTo(ZYMetaImage *img, const uint8_t *target, const uint8_t **outFields, int maxOut) {
     __block int found = 0;
     ZYScanAligned(img, ^(const uint8_t *pos) {
@@ -327,7 +341,8 @@ static int ZYFindRelativePointersTo(ZYMetaImage *img, const uint8_t *target, con
             return;
         }
         int32_t rel = ZYMetaReadS32(pos);
-        if ((const uint8_t *)pos + rel == target) {
+        if ((const uint8_t *)pos + rel == target
+            || (const uint8_t *)pos + (rel & ~(int32_t)1) == target) {
             outFields[found++] = pos;
         }
     });
@@ -343,31 +358,85 @@ typedef struct {
     uint32_t numRequirements;
 } ZYConformanceInfo;
 
-// 验证 record 是否合法的一致性记录（Protocol 指向 kind=3 且名为 AccountContext，TypeRef 指向 typeDesc）
-static BOOL ZYValidateConformanceRecord(const uint8_t *record, const uint8_t *typeDesc, ZYConformanceInfo *outInfo) {
+// 验证 record 是否为 AccountContextImpl : AccountContext 的一致性记录；失败时给出原因
+static BOOL ZYValidateConformanceRecord(const uint8_t *record,
+                                        const uint8_t *expectedTypeDesc,
+                                        NSString **outReason,
+                                        ZYConformanceInfo *outInfo) {
     if (!ZYAddrReadable(record, 16)) {
+        if (outReason != NULL) {
+            *outReason = @"记录地址不可读";
+        }
         return NO;
     }
     uint32_t flags = ZYMetaReadU32(record + 12);
     uint32_t refKind = (flags >> 3) & 0x7u;
-    if (refKind != 0) {
-        return NO; // 只处理 DirectTypeDescriptor
+
+    const uint8_t *protoDesc = ZYResolveIndirectable(record + 0);
+    const uint8_t *typeDesc = ZYResolveIndirectable(record + 4);
+    if (protoDesc == NULL || typeDesc == NULL) {
+        if (outReason != NULL) {
+            *outReason = @"Protocol/TypeRef 指针无法解析";
+        }
+        return NO;
     }
-    const uint8_t *protoDesc = record + ZYMetaReadS32(record + 0);
-    const uint8_t *typeRef = record + ZYMetaReadS32(record + 4);
-    if (typeRef != typeDesc) {
+
+    const char *typeName = ZYDescriptorName(typeDesc, ZY_KIND_CLASS);
+    if (typeName == NULL) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"TypeRef 0x%lx 不是 Class 描述符（kind≠16）", (unsigned long)(uintptr_t)typeDesc];
+        }
         return NO;
     }
     const char *protoName = ZYDescriptorName(protoDesc, ZY_KIND_PROTOCOL);
-    if (protoName == NULL || !ZYNameEquals((const uint8_t *)protoName, "AccountContext")) {
+    if (protoName == NULL) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"Protocol 0x%lx 不是协议描述符（kind≠3）", (unsigned long)(uintptr_t)protoDesc];
+        }
+        return NO;
+    }
+    if (strcmp(typeName, "AccountContextImpl") != 0) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"TypeRef 名=「%s」≠AccountContextImpl", typeName];
+        }
+        return NO;
+    }
+    if (expectedTypeDesc != NULL && typeDesc != expectedTypeDesc) {
+        if (outReason != NULL) {
+            *outReason = @"TypeRef 与扫描到的类描述符不一致";
+        }
+        return NO;
+    }
+    if (strcmp(protoName, "AccountContext") != 0) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"协议名=「%s」≠AccountContext", protoName];
+        }
+        return NO;
+    }
+    if (refKind != 0) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"flags=0x%x refKind=%u 非直接类型", flags, refKind];
+        }
         return NO;
     }
     if (!ZYAddrReadable(protoDesc, 24)) {
+        if (outReason != NULL) {
+            *outReason = @"协议描述符不可读";
+        }
         return NO;
     }
-    const uint8_t *wt = (record + 8) + ZYMetaReadS32(record + 8);
     uint32_t reqs = ZYMetaReadU32(protoDesc + 16);
-    if (wt == NULL || reqs == 0 || reqs > 4000) {
+    const uint8_t *wt = ZYResolveDirect(record + 8);
+    if (reqs == 0 || reqs > 4000) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"要求数异常=%u", reqs];
+        }
+        return NO;
+    }
+    if (!ZYAddrReadable(wt, (size_t)(1 + reqs) * sizeof(uint64_t))) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"witness 表 0x%lx 不可读（需要 %u 项）", (unsigned long)(uintptr_t)wt, reqs + 1];
+        }
         return NO;
     }
     if (outInfo != NULL) {
@@ -383,7 +452,7 @@ static BOOL ZYValidateConformanceRecord(const uint8_t *record, const uint8_t *ty
 }
 
 // 路径 A：按 __swift5_proto 段遍历（如果该段存在）
-static BOOL ZYFindConformanceViaProtoSection(ZYMetaImage *img, ZYConformanceInfo *outInfo, NSUInteger *outScanned) {
+static BOOL ZYFindConformanceViaProtoSection(ZYMetaImage *img, ZYConformanceInfo *outInfo, NSUInteger *outScanned, NSMutableArray<NSString *> *outNotes) {
     if (img->swiftProto == NULL || img->swiftProtoSize < 4) {
         return NO;
     }
@@ -392,27 +461,24 @@ static BOOL ZYFindConformanceViaProtoSection(ZYMetaImage *img, ZYConformanceInfo
     size_t entryCount = img->swiftProtoSize / 4;
     for (size_t idx = 0; idx < entryCount; idx++) {
         const uint8_t *field = img->swiftProto + idx * 4;
-        const uint8_t *record = field + ZYMetaReadS32(field);
+        const uint8_t *record = ZYResolveDirect(field);
         if (!ZYAddrReadable(record, 16)) {
             continue;
         }
         scanned++;
-        uint32_t flags = ZYMetaReadU32(record + 12);
-        if (((flags >> 3) & 0x7u) != 0) {
+        // 快速筛：TypeRef 是否为名为 AccountContextImpl 的 Class 描述符
+        const uint8_t *typeDesc = ZYResolveIndirectable(record + 4);
+        const char *typeName = ZYDescriptorName(typeDesc, ZY_KIND_CLASS);
+        if (typeName == NULL || strcmp(typeName, "AccountContextImpl") != 0) {
             continue;
         }
-        const uint8_t *pDesc = record + ZYMetaReadS32(record + 0);
-        const uint8_t *tDesc = record + ZYMetaReadS32(record + 4);
-        const char *pName = ZYDescriptorName(pDesc, ZY_KIND_PROTOCOL);
-        const char *tName = ZYDescriptorName(tDesc, ZY_KIND_CLASS);
-        if (pName == NULL || tName == NULL) {
-            continue;
+        NSString *reason = nil;
+        if (ZYValidateConformanceRecord(record, NULL, &reason, outInfo)) {
+            hit = YES;
+            break;
         }
-        if (strcmp(pName, "AccountContext") == 0 && strcmp(tName, "AccountContextImpl") == 0) {
-            if (ZYValidateConformanceRecord(record, tDesc, outInfo)) {
-                hit = YES;
-                break;
-            }
+        if (outNotes != nil && outNotes.count < 4) {
+            [outNotes addObject:[NSString stringWithFormat:@"proto段记录@0x%lx：%@", (unsigned long)(uintptr_t)record, reason ?: @"未知原因"]];
         }
     }
     if (outScanned != NULL) {
@@ -422,7 +488,7 @@ static BOOL ZYFindConformanceViaProtoSection(ZYMetaImage *img, ZYConformanceInfo
 }
 
 // 路径 B：纯字节扫描（不依赖 section 名）
-static BOOL ZYFindConformanceViaScan(ZYMetaImage *img, ZYConformanceInfo *outInfo, int *outStringHits, int *outTypeDescCount, int *outRecordCandidateCount) {
+static BOOL ZYFindConformanceViaScan(ZYMetaImage *img, ZYConformanceInfo *outInfo, int *outStringHits, int *outTypeDescCount, int *outRecordCandidateCount, NSMutableArray<NSString *> *outNotes) {
     const uint8_t *typeDescs[8];
     int stringHits = 0;
     int typeCount = ZYFindContextDescriptors(img, "AccountContextImpl", ZY_KIND_CLASS, typeDescs, 8, &stringHits);
@@ -442,11 +508,15 @@ static BOOL ZYFindConformanceViaScan(ZYMetaImage *img, ZYConformanceInfo *outInf
         for (int f = 0; f < fieldCount; f++) {
             const uint8_t *record = fields[f] - 4; // TypeRef 字段在 record+4
             recordCandidates++;
-            if (ZYValidateConformanceRecord(record, typeDescs[t], outInfo)) {
+            NSString *reason = nil;
+            if (ZYValidateConformanceRecord(record, typeDescs[t], &reason, outInfo)) {
                 if (outRecordCandidateCount != NULL) {
                     *outRecordCandidateCount = recordCandidates;
                 }
                 return YES;
+            }
+            if (outNotes != nil && outNotes.count < 4) {
+                [outNotes addObject:[NSString stringWithFormat:@"候选记录@0x%lx：%@", (unsigned long)(uintptr_t)record, reason ?: @"未知原因"]];
             }
         }
     }
@@ -518,20 +588,24 @@ BOOL ZYInstallAccountWitnessHook(void) {
             continue;
         }
         NSString *base = [[NSString stringWithUTF8String:imgPath] lastPathComponent];
+        NSMutableArray<NSString *> *notes = [NSMutableArray array];
 
         NSUInteger protoScanned = 0;
-        BOOL hit = ZYFindConformanceViaProtoSection(&img, &info, &protoScanned);
-        if (hit) {
-            [reportLines addObject:[NSString stringWithFormat:@"%@：__swift5_proto 扫描 %lu 条 → 命中", base, (unsigned long)protoScanned]];
-            found = YES;
-            foundImageName = base;
-            break;
-        }
+        BOOL hit = ZYFindConformanceViaProtoSection(&img, &info, &protoScanned, notes);
         int stringHits = 0, typeDesc = 0, recordCand = 0;
-        hit = ZYFindConformanceViaScan(&img, &info, &stringHits, &typeDesc, &recordCand);
-        [reportLines addObject:[NSString stringWithFormat:@"%@：types=%luB proto=%luB proto扫描=%lu 字符串=%d 类描述符=%d 候选记录=%d → %@",
-                                base, (unsigned long)img.swiftTypesSize, (unsigned long)img.swiftProtoSize,
-                                (unsigned long)protoScanned, stringHits, typeDesc, recordCand, hit ? @"命中" : @"未命中"]];
+        if (!hit) {
+            hit = ZYFindConformanceViaScan(&img, &info, &stringHits, &typeDesc, &recordCand, notes);
+        }
+
+        NSMutableString *line = [NSMutableString stringWithFormat:
+                                 @"%@：types=%luB proto=%luB proto扫描=%lu 字符串=%d 类描述符=%d 候选记录=%d → %@",
+                                 base, (unsigned long)img.swiftTypesSize, (unsigned long)img.swiftProtoSize,
+                                 (unsigned long)protoScanned, stringHits, typeDesc, recordCand, hit ? @"命中" : @"未命中"];
+        for (NSString *note in notes) {
+            [line appendFormat:@"；%@", note];
+        }
+        [reportLines addObject:line];
+
         if (hit) {
             found = YES;
             foundImageName = base;
@@ -553,15 +627,6 @@ BOOL ZYInstallAccountWitnessHook(void) {
     gWitnessRequirementCount = info.numRequirements;
     [summary appendFormat:@"命中框架：%@；witness=0x%lx；要求数=%u\n",
      foundImageName, (unsigned long)(uintptr_t)info.witnessTable, info.numRequirements];
-
-    size_t tableBytes = (size_t)(1 + info.numRequirements) * sizeof(uint64_t);
-    if (!ZYAddrReadable(info.witnessTable, tableBytes)) {
-        [summary appendFormat:@"witness 表 0x%lx 不可读（需要 %zu 字节），放弃\n",
-         (unsigned long)(uintptr_t)info.witnessTable, tableBytes];
-        gWitnessSummary = [summary copy];
-        ZYLog(@"[witness] witness 表地址不可读：%p", info.witnessTable);
-        return NO;
-    }
 
     const uint64_t *words = (const uint64_t *)info.witnessTable;
     NSMutableArray<NSString *> *candTexts = [NSMutableArray array];

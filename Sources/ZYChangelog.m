@@ -5,6 +5,22 @@
 
 NSString *ZYChangelogText(void) {
     NSArray<NSString *> *lines = @[
+        @"【v1.0.6】2026-12-16  修正可间接相对指针解析 + 失败原因诊断",
+        @"",
+        @"◆ 关键发现（v1.0.5 自检）",
+        @"  · TelegramUIFramework：字符串=4、类描述符=1、候选记录=2，但未命中",
+        @"  · 根因：一致性记录里的 Protocol / TypeRef 是「可间接相对指针」",
+        @"    （RelativeIndirectablePointer，最低 1 位是间接标记：base+(raw&~1)，",
+        @"    若 raw&1 再从该地址读出真正指针），v1.0.5 直接当普通相对指针解析导致失败",
+        @"",
+        @"◆ 修复",
+        @"  · 新增 ZYResolveIndirectable：按 Swift ABI 正确解析可间接相对指针",
+        @"    （Protocol@+0、TypeRef@+4），WitnessTablePattern@+8 仍按直接相对指针",
+        @"  · 路径 A（__swift5_proto 段）先快速筛 TypeRef 名为 AccountContextImpl 的记录，",
+        @"    再完整校验；路径 B（字节扫描）同时匹配直接与低位间接两种相对指针",
+        @"  · 每个失败候选都输出原因：TypeRef 名、协议名、kind、flags/refKind、",
+        @"    要求数、witness 表可读性等，下一轮可直接定位",
+        @"",
         @"【v1.0.5】2026-12-16  修正 Swift 类描述符 kind（Class=16 不是 4）+ 逐框架扫描",
         @"",
         @"◆ 关键发现（v1.0.4 自检）",

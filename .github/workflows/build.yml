@@ -1,0 +1,147 @@
+name: Build TelegramZhiYao
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: '可选：已解密的 Telegram .ipa 直链；填写后额外产出注入好的 Telegram_ZhiYao.ipa'
+        required: false
+        default: ''
+      ipa_name:
+        description: '注入后 ipa 的输出文件名（不含 .ipa）'
+        required: false
+        default: 'Telegram_ZhiYao'
+
+permissions:
+  contents: write
+
+env:
+  DYLIB_NAME: TelegramZhiYao
+
+jobs:
+  build-dylib:
+    name: Build TelegramZhiYao.dylib
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile dylib (arm64 + arm64e)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          COMMON=(
+            -miphoneos-version-min=15.0
+            -isysroot "$SDK"
+            -dynamiclib
+            -fobjc-arc
+            -O2
+            -I Sources
+            -install_name "@executable_path/Frameworks/${DYLIB_NAME}.dylib"
+            -framework UIKit
+            -framework Foundation
+            -framework QuartzCore
+            -o "build/${DYLIB_NAME}.dylib"
+            Sources/ZYConfig.m
+            Sources/ZYLog.m
+            Sources/ZYChangelog.m
+            Sources/ZYSymbols.m
+            Sources/ZYPremium.m
+            Sources/ZYUI.m
+            Sources/ZYMain.m
+          )
+          if xcrun --sdk iphoneos clang -arch arm64 -arch arm64e "${COMMON[@]}"; then
+            echo "Built universal dylib (arm64 + arm64e)"
+          else
+            echo "::warning::arm64e slice build failed; falling back to arm64 only"
+            xcrun --sdk iphoneos clang -arch arm64 "${COMMON[@]}"
+          fi
+          lipo -info "build/${DYLIB_NAME}.dylib"
+          nm -gU "build/${DYLIB_NAME}.dylib" | grep -c "ZY" || true
+
+      - name: Ad-hoc sign dylib
+        run: |
+          set -euo pipefail
+          DYLIB="build/${DYLIB_NAME}.dylib"
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || true
+          fi
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S "$DYLIB"
+          else
+            codesign --force --sign - "$DYLIB"
+          fi
+          file "$DYLIB"
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramZhiYao-dylib
+          path: build/TelegramZhiYao.dylib
+          if-no-files-found: error
+
+      - name: Attach dylib to Release (tag only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/TelegramZhiYao.dylib
+
+  build-injected-ipa:
+    name: Inject dylib into IPA
+    needs: build-dylib
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.ipa_url != ''
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download built dylib
+        uses: actions/download-artifact@v4
+        with:
+          name: TelegramZhiYao-dylib
+          path: build
+
+      - name: Install tools (insert_dylib, ldid)
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          curl -fsSL --retry 3 -o tools/insert_dylib.tar.gz \
+            https://codeload.github.com/Tyilo/insert_dylib/tar.gz/refs/heads/master
+          tar -xzf tools/insert_dylib.tar.gz -C tools
+          clang -O2 -o tools/insert_dylib tools/insert_dylib-master/insert_dylib/main.c
+          chmod +x tools/insert_dylib
+          echo "$PWD/tools" >> "$GITHUB_PATH"
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || true
+          fi
+          command -v ldid || echo "ldid unavailable, injector will fall back to codesign"
+
+      - name: Download input IPA
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 2 -o input.ipa "${{ github.event.inputs.ipa_url }}"
+          ls -lh input.ipa
+
+      - name: Inject dylib and re-sign
+        run: |
+          set -euo pipefail
+          export INSERT_DYLIB="$PWD/tools/insert_dylib"
+          OUT="${{ github.event.inputs.ipa_name }}.ipa"
+          python3 scripts/inject_ipa.py input.ipa build/TelegramZhiYao.dylib "$OUT"
+          ls -lh "$OUT"
+
+      - name: Upload injected IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramZhiYao-ipa
+          path: ${{ github.event.inputs.ipa_name }}.ipa
+          if-no-files-found: error

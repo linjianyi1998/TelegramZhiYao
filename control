@@ -1,0 +1,10 @@
+Package: com.zhyao.telegrampremium
+Name: TelegramZhiYao
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Telegram 本地会员增强插件（作者：知遥）—— 可视化面板、会员本地伪装、无限置顶尝试、付费墙拦截
+Maintainer: 知遥 (@linjianyi1998)
+Author: 知遥 (@linjianyi1998)
+Section: Tweaks
+Depends: mobilesubstrate
+Icon: https://raw.githubusercontent.com/linjianyi1998/TelegramZhiYao/main/icon.png

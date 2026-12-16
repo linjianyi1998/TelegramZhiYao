@@ -1,0 +1,28 @@
+// ZYSymbols.h
+// Swift 导出符号枚举 + 函数级 Hook 引擎（优先 ElleKit/Substrate，其次内置 arm64 内联 Hook）
+
+#ifndef ZY_SYMBOLS_H
+#define ZY_SYMBOLS_H
+
+#import <Foundation/Foundation.h>
+
+/// 扫描主程序（Telegram 可执行文件）导出表，返回 @{@"name": NSString, @"addr": NSNumber}。
+/// requiredSubstrings 非空时，符号名必须同时包含全部子串才返回；为空则返回全部（上限 maxCount，0 表示不限制）。
+NSArray<NSDictionary *> *ZYScanExports(NSArray<NSString *> *requiredSubstrings, NSUInteger maxCount);
+
+/// 先 dlsym，失败再从主程序导出表按名字精确查找。
+void *ZYFindExport(NSString *exactName);
+
+/// 函数级 Hook。成功时 originalOut 返回可调用原函数的跳板指针。
+BOOL ZYHookFunction(void *target, void *replacement, void **originalOut);
+
+/// 当前可用的 Hook 引擎描述（未使用前返回 nil）。
+NSString *ZYHookEngineName(void);
+
+/// 系统是否提供 MSHookFunction（ElleKit / Substrate / libhooker）。
+BOOL ZYMSHookAvailable(void);
+
+/// 指针去签名（arm64e）。
+uintptr_t ZYStripPointer(const void *ptr);
+
+#endif

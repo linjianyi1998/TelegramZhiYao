@@ -8,7 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-#define ZY_VERSION      @"1.0.6"
+#define ZY_VERSION      @"1.0.7"
 #define ZY_AUTHOR       @"知遥"
 #define ZY_GITHUB       @"linjianyi1998"
 #define ZY_REPO         @"TelegramZhiYao"

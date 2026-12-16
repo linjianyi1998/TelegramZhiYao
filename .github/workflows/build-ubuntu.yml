@@ -52,6 +52,34 @@ jobs:
           done
           ls -la build/arm64 build/arm64e | head -40
 
+      - name: Dump arm64e relocations (debug)
+        run: |
+          set -euxo pipefail
+          python3 - <<'PYEOF'
+          import struct
+          p = 'build/arm64e/ZYChangelog.o'
+          d = open(p, 'rb').read()
+          ncmds = struct.unpack_from('<I', d, 16)[0]
+          off = 32
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from('<II', d, off)
+              if cmd == 0x19:
+                  nsects = struct.unpack_from('<I', d, off + 64)[0]
+                  so = off + 72
+                  for _s in range(nsects):
+                      sn = d[so:so + 16].rstrip(b'\0').decode()
+                      reloff, nreloc = struct.unpack_from('<II', d, so + 56)
+                      if nreloc:
+                          print('SECTION', sn, 'nreloc', nreloc)
+                          for i in range(min(nreloc, 10)):
+                              addr, info = struct.unpack_from('<iI', d, reloff + 8 * i)
+                              print('  [%d] addr=%d type=%d pcrel=%d len=%d extern=%d sym=%d' % (
+                                  i, addr, (info >> 28) & 0xf, (info >> 24) & 1, (info >> 25) & 3,
+                                  (info >> 27) & 1, info & 0xffffff))
+                      so += 80
+              off += cmdsize
+          PYEOF
+
       - name: Fix ADDEND relocation order (lld compatibility)
         run: |
           set -euxo pipefail

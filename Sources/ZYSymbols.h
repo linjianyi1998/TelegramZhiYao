@@ -10,6 +10,9 @@
 /// requiredSubstrings 非空时，符号名必须同时包含全部子串才返回；为空则返回全部（上限 maxCount，0 表示不限制）。
 NSArray<NSDictionary *> *ZYScanExports(NSArray<NSString *> *requiredSubstrings, NSUInteger maxCount);
 
+/// 导出表里的符号总数（所有 terminal 节点，含 data / reexport）。
+NSUInteger ZYExportSymbolCount(void);
+
 /// 先 dlsym，失败再从主程序导出表按名字精确查找。
 void *ZYFindExport(NSString *exactName);
 
@@ -21,6 +24,12 @@ NSString *ZYHookEngineName(void);
 
 /// 系统是否提供 MSHookFunction（ElleKit / Substrate / libhooker）。
 BOOL ZYMSHookAvailable(void);
+
+/// 探测：mmap RWX 是否可用。
+BOOL ZYProbeExecAlloc(void);
+
+/// 探测：主程序 __TEXT 首页能否被 vm_protect 成可写（测完立即恢复，不写入内容）。返回 kern_return_t。
+int ZYProbeCodePageWritable(void);
 
 /// 指针去签名（arm64e）。
 uintptr_t ZYStripPointer(const void *ptr);

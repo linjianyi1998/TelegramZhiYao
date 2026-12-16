@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.0.1（2026-12-16）修复导出表解析 + 环境探测
+
+### 关键修复
+- 修正 Mach-O 导出表（trie）遍历算法：子节点是用**相对 trie 起点的 ULEB 偏移**指向，旧版误按内联节点解析，导致导出表永远扫出 0 个符号；修正后可在真实 Mach-O 上枚举出全部导出符号（与 `nm` 结果一致）
+- 修复后 `TelegramCore.EnginePeer.isPremium` / `AccountContextImpl.isPremium` 符号可被正确定位，越狱 / 可写代码页环境即可自动挂钩
+
+### 自检页新增诊断
+- 导出表符号总数、含 `isPremium` / `EnginePeer` 的导出符号列表
+- `mmap RWX` 探测、`__TEXT` 首页 `vm_protect` 可写探测（只探测不写入）
+- 可据此判断当前注入环境（TrollFools 非越狱 / 越狱）能否安装内联 Hook
+
 ## v1.0.0（2026-12-16）首个版本
 
 ### 可视化面板

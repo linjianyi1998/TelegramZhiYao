@@ -27,6 +27,13 @@ static NSMutableArray<NSString *> *gSwiftHookedNames = nil;
 static NSMutableArray<NSString *> *gObjCHookedNames = nil;
 static NSUInteger gExportPremiumGetterCount = 0;
 
+static BOOL gProbeDone = NO;
+static NSUInteger gExportTotal = 0;
+static BOOL gExecAllocOK = NO;
+static int gCodePageKR = -1;
+static NSArray<NSString *> *gExportIsPremiumNames = nil;
+static NSArray<NSString *> *gExportEnginePeerNames = nil;
+
 static BOOL gPaywallHooksInstalled = NO;
 static IMP gOrigPresentVC = NULL;
 static IMP gOrigPushVC = NULL;
@@ -99,7 +106,59 @@ static NSDictionary *ZYFindSwiftGetter(NSString *exactName, NSArray<NSString *> 
     return nil;
 }
 
+static void ZYRunEnvironmentProbes(void) {
+    if (gProbeDone) {
+        return;
+    }
+    gProbeDone = YES;
+
+    gExportTotal = ZYExportSymbolCount();
+    gExecAllocOK = ZYProbeExecAlloc();
+    gCodePageKR = ZYProbeCodePageWritable();
+
+    NSArray<NSDictionary *> *premiumItems = ZYScanExports(@[@"isPremium"], 24);
+    NSMutableArray<NSString *> *premiumNames = [NSMutableArray array];
+    for (NSDictionary *item in premiumItems) {
+        NSString *name = item[@"name"];
+        if ([name isKindOfClass:[NSString class]]) {
+            [premiumNames addObject:name];
+        }
+    }
+    gExportIsPremiumNames = [premiumNames copy];
+
+    NSArray<NSDictionary *> *peerItems = ZYScanExports(@[@"EnginePeer"], 24);
+    NSMutableArray<NSString *> *peerNames = [NSMutableArray array];
+    for (NSDictionary *item in peerItems) {
+        NSString *name = item[@"name"];
+        if ([name isKindOfClass:[NSString class]]) {
+            [peerNames addObject:name];
+        }
+    }
+    gExportEnginePeerNames = [peerNames copy];
+
+    ZYLog(@"[probe] 导出表符号总数=%lu，mmap RWX=%@，__TEXT 可写探测 kr=%d（0=成功）",
+          (unsigned long)gExportTotal, gExecAllocOK ? @"可用" : @"不可用", gCodePageKR);
+    if (premiumNames.count > 0) {
+        NSUInteger limit = MIN(premiumNames.count, (NSUInteger)5);
+        ZYLog(@"[probe] 导出表含 isPremium 的符号 %lu 个，例如：%@",
+              (unsigned long)premiumNames.count,
+              [premiumNames subarrayWithRange:NSMakeRange(0, limit)]);
+    } else {
+        ZYLog(@"[probe] 导出表中没有名称含 isPremium 的符号");
+    }
+    if (peerNames.count > 0) {
+        NSUInteger limit = MIN(peerNames.count, (NSUInteger)5);
+        ZYLog(@"[probe] 导出表含 EnginePeer 的符号 %lu 个，例如：%@",
+              (unsigned long)peerNames.count,
+              [peerNames subarrayWithRange:NSMakeRange(0, limit)]);
+    } else {
+        ZYLog(@"[probe] 导出表中没有名称含 EnginePeer 的符号");
+    }
+}
+
 static void ZYInstallSwiftPremiumHooks(void) {
+    ZYRunEnvironmentProbes();
+
     // 1. EnginePeer.isPremium（主目标）
     NSDictionary *peerSym = ZYFindSwiftGetter(@"$s11TelegramCore10EnginePeerO9isPremiumSbvg",
                                               @[@"EnginePeer", @"9isPremium", @"Sbvg"]);
@@ -375,7 +434,20 @@ NSString *ZYBuildDiagnostics(void) {
     [text appendString:@"\n[注入环境]\n"];
     [text appendFormat:@"MSHookFunction：%@\n", ZYMSHookAvailable() ? @"可用（ElleKit/Substrate）" : @"不可用"];
     [text appendFormat:@"Hook 引擎：%@\n", ZYHookEngineName() ?: @"尚未安装"];
-    [text appendFormat:@"导出表 isPremium getter 符号：%lu 个\n", (unsigned long)gExportPremiumGetterCount];
+    [text appendFormat:@"导出表符号总数：%lu\n", (unsigned long)gExportTotal];
+    [text appendFormat:@"mmap RWX：%@\n", gExecAllocOK ? @"可用" : @"不可用"];
+    [text appendFormat:@"__TEXT 可写探测：%@\n", gCodePageKR == 0 ? @"成功（可内联 Hook）" : [NSString stringWithFormat:@"失败（kr=%d）", gCodePageKR]];
+    [text appendFormat:@"含 isPremium 的导出：%lu 个\n", (unsigned long)gExportIsPremiumNames.count];
+    NSUInteger pLimit = MIN(gExportIsPremiumNames.count, (NSUInteger)6);
+    for (NSUInteger i = 0; i < pLimit; i++) {
+        [text appendFormat:@"  · %@\n", gExportIsPremiumNames[i]];
+    }
+    [text appendFormat:@"含 EnginePeer 的导出：%lu 个\n", (unsigned long)gExportEnginePeerNames.count];
+    NSUInteger eLimit = MIN(gExportEnginePeerNames.count, (NSUInteger)6);
+    for (NSUInteger i = 0; i < eLimit; i++) {
+        [text appendFormat:@"  · %@\n", gExportEnginePeerNames[i]];
+    }
+    [text appendFormat:@"isPremium getter(Sbvg) 符号：%lu 个\n", (unsigned long)gExportPremiumGetterCount];
 
     [text appendString:@"\n[Swift 会员 Hook]\n"];
     [text appendFormat:@"EnginePeer.isPremium：%@\n", gEnginePeerHooked ? @"已挂钩" : @"未挂钩"];

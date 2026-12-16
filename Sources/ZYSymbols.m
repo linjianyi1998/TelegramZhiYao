@@ -89,113 +89,124 @@ static BOOL ZYReadULEB128(const uint8_t **pp, const uint8_t *end, uint64_t *out)
     return NO;
 }
 
-static BOOL ZYNameMatches(NSString *name, NSArray<NSString *> *filters) {
-    if (name == nil) {
+static BOOL ZYNameMatchesC(const char *name, NSArray<NSString *> *filters) {
+    if (name == NULL) {
         return NO;
     }
     if (filters.count == 0) {
         return YES;
     }
     for (NSString *filter in filters) {
-        if (![name containsString:filter]) {
+        const char *needle = filter.UTF8String;
+        if (needle == NULL || needle[0] == '\0' || strstr(name, needle) == NULL) {
             return NO;
         }
     }
     return YES;
 }
 
-// 返回指向当前节点末尾（下一个兄弟节点起点）的指针；越界返回 end。
-static const uint8_t *ZYWalkTrie(const uint8_t *trieStart,
-                                 const uint8_t *node,
-                                 const uint8_t *end,
-                                 char *prefix,
-                                 size_t prefixLen,
-                                 size_t prefixCap,
-                                 NSArray<NSString *> *filters,
-                                 uintptr_t base,
-                                 uintptr_t textLow,
-                                 uintptr_t textHigh,
-                                 NSMutableArray<NSDictionary *> *out,
-                                 NSUInteger maxCount,
-                                 int depth) {
-    if (node == NULL || node < trieStart || node >= end || depth > 256) {
-        return end;
+// 导出表节点格式（ld64/lld 一致）：
+//   uleb128 terminalSize（无符号信息时为 0）
+//   [terminal data: uleb flags (+ uleb address / reexport 数据)]
+//   uint8  childCount
+//   重复 childCount 次：edge 字符串（\0 结尾） + uleb128 子节点偏移（相对 trie 起点）
+// 注意：子节点不在父节点内联，而是用相对 trie 起点的 ULEB 偏移指向。
+static void ZYWalkTrie(const uint8_t *trieStart,
+                       const uint8_t *trieEnd,
+                       uint64_t nodeOffset,
+                       char *prefix,
+                       size_t prefixLen,
+                       size_t prefixCap,
+                       NSArray<NSString *> *filters,
+                       uintptr_t base,
+                       uintptr_t textLow,
+                       uintptr_t textHigh,
+                       NSMutableArray<NSDictionary *> *out,
+                       NSUInteger *terminalCounter,
+                       NSUInteger maxCount,
+                       int depth) {
+    if (depth > 1024) {
+        return;
     }
-    if (maxCount > 0 && out.count >= maxCount) {
-        return end;
+    if (out != nil && maxCount > 0 && out.count >= maxCount) {
+        return;
+    }
+    uint64_t trieSize = (uint64_t)(trieEnd - trieStart);
+    if (nodeOffset >= trieSize) {
+        return;
     }
 
-    const uint8_t *p = node;
+    const uint8_t *p = trieStart + (size_t)nodeOffset;
     uint64_t terminalSize = 0;
-    if (!ZYReadULEB128(&p, end, &terminalSize)) {
-        return end;
+    if (!ZYReadULEB128(&p, trieEnd, &terminalSize)) {
+        return;
+    }
+    const uint8_t *termEnd = p + (size_t)terminalSize;
+    if (termEnd > trieEnd || termEnd < p) {
+        return;
     }
 
-    const uint8_t *children = p;
     if (terminalSize > 0) {
-        const uint8_t *termEnd = p + (size_t)terminalSize;
-        if (termEnd > end || termEnd < p) {
-            return end;
-        }
         const uint8_t *q = p;
         uint64_t flags = 0;
         if (ZYReadULEB128(&q, termEnd, &flags)) {
+            if (terminalCounter != NULL) {
+                *terminalCounter += 1;
+            }
             uint64_t kind = flags & 0x3u; // 0 = regular, 1 = thread-local, 2 = absolute
             BOOL reexport = (flags & 0x08u) != 0;
-            if (!reexport && (kind == 0 || kind == 2)) {
+            if (out != nil && !reexport && (kind == 0 || kind == 2)) {
                 uint64_t offset = 0;
                 if (ZYReadULEB128(&q, termEnd, &offset)) {
                     uintptr_t addr = (kind == 2) ? (uintptr_t)offset : (base + (uintptr_t)offset);
                     BOOL inRange = (kind == 2) || (addr >= textLow && addr < textHigh);
-                    if (inRange && prefix[0] != '\0') {
+                    if (inRange && prefix[0] != '\0' && ZYNameMatchesC(prefix, filters)) {
                         NSString *name = [NSString stringWithUTF8String:prefix];
-                        if (ZYNameMatches(name, filters)) {
+                        if (name != nil) {
                             [out addObject:@{@"name": name, @"addr": @(addr)}];
                         }
                     }
                 }
             }
         }
-        children = termEnd;
     }
 
-    if (children >= end) {
-        return end;
+    const uint8_t *cursor = termEnd;
+    if (cursor >= trieEnd) {
+        return;
     }
-    uint8_t childCount = *children++;
-    const uint8_t *cursor = children;
+    uint8_t childCount = *cursor++;
     for (uint8_t i = 0; i < childCount; i++) {
-        if (cursor >= end) {
-            return end;
+        if (out != nil && maxCount > 0 && out.count >= maxCount) {
+            return;
         }
-        size_t edgeLen = strnlen((const char *)cursor, (size_t)(end - cursor));
-        if (cursor + edgeLen >= end) {
-            return end;
+        if (cursor >= trieEnd) {
+            return;
         }
-        const uint8_t *childNode = cursor + edgeLen + 1;
-        if (prefixLen + edgeLen < prefixCap) {
-            memcpy(prefix + prefixLen, cursor, edgeLen);
-            prefix[prefixLen + edgeLen] = '\0';
-            const uint8_t *next = ZYWalkTrie(trieStart, childNode, end, prefix, prefixLen + edgeLen, prefixCap,
-                                             filters, base, textLow, textHigh, out, maxCount, depth + 1);
-            prefix[prefixLen] = '\0';
-            if (next == end || next <= cursor) {
-                // 不再继续遍历，避免异常数据导致死循环
-                return end;
-            }
-            cursor = next;
-        } else {
-            // 名字过长，无法容纳：跳过该子树（通过递归到临时空缓冲区会丢名字，直接保守返回）
-            return end;
+        size_t edgeLen = strnlen((const char *)cursor, (size_t)(trieEnd - cursor));
+        if (cursor + edgeLen >= trieEnd) {
+            return;
         }
-        if (maxCount > 0 && out.count >= maxCount) {
-            return end;
+        const uint8_t *edge = cursor;
+        cursor += edgeLen + 1;
+        uint64_t childOffset = 0;
+        if (!ZYReadULEB128(&cursor, trieEnd, &childOffset)) {
+            return;
         }
+        if (prefixLen + edgeLen >= prefixCap) {
+            continue;
+        }
+        memcpy(prefix + prefixLen, edge, edgeLen);
+        prefix[prefixLen + edgeLen] = '\0';
+        ZYWalkTrie(trieStart, trieEnd, childOffset, prefix, prefixLen + edgeLen, prefixCap,
+                   filters, base, textLow, textHigh, out, terminalCounter, maxCount, depth + 1);
+        prefix[prefixLen] = '\0';
     }
-    return cursor;
 }
 
-NSArray<NSDictionary *> *ZYScanExports(NSArray<NSString *> *requiredSubstrings, NSUInteger maxCount) {
+static NSArray<NSDictionary *> *ZYScanExportsInternal(NSArray<NSString *> *requiredSubstrings,
+                                                      NSUInteger maxCount,
+                                                      NSUInteger *terminalCounter) {
     NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
     const struct mach_header_64 *mh = ZYMainHeader();
     if (mh == NULL || mh->magic != MH_MAGIC_64) {
@@ -244,13 +255,24 @@ NSArray<NSDictionary *> *ZYScanExports(NSArray<NSString *> *requiredSubstrings, 
         return result;
     }
     @try {
-        ZYWalkTrie(trieStart, trieStart, trieEnd, prefix, 0, 2048, requiredSubstrings,
-                   base, base, base + textSize, result, maxCount, 0);
+        ZYWalkTrie(trieStart, trieEnd, 0, prefix, 0, 2048, requiredSubstrings,
+                   base, base, base + textSize, result, terminalCounter, maxCount, 0);
     } @catch (__unused NSException *exception) {
         ZYLog(@"[符号] 导出表解析异常");
     }
     free(prefix);
     return result;
+}
+
+NSArray<NSDictionary *> *ZYScanExports(NSArray<NSString *> *requiredSubstrings, NSUInteger maxCount) {
+    return ZYScanExportsInternal(requiredSubstrings, maxCount, NULL);
+}
+
+NSUInteger ZYExportSymbolCount(void) {
+    NSUInteger counter = 0;
+    // 用不可能命中的过滤串：只统计 terminal 数量，不收集结果
+    ZYScanExportsInternal(@[@"\x01__zy_never_match__"], 0, &counter);
+    return counter;
 }
 
 void *ZYFindExport(NSString *exactName) {
@@ -272,6 +294,36 @@ void *ZYFindExport(NSString *exactName) {
         }
     }
     return NULL;
+}
+
+#pragma mark - Probes
+
+BOOL ZYProbeExecAlloc(void) {
+    void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+        return NO;
+    }
+    munmap(mem, 4096);
+    return YES;
+}
+
+int ZYProbeCodePageWritable(void) {
+    const struct mach_header_64 *mh = ZYMainHeader();
+    if (mh == NULL) {
+        return (int)KERN_FAILURE;
+    }
+    size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
+    if (pageSize == 0) {
+        pageSize = 16384;
+    }
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)mh, (vm_size_t)pageSize, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr == KERN_SUCCESS) {
+        // 立即恢复为只读可执行，不写入任何内容
+        vm_protect(mach_task_self(), (vm_address_t)mh, (vm_size_t)pageSize, FALSE,
+                   VM_PROT_READ | VM_PROT_EXECUTE);
+    }
+    return (int)kr;
 }
 
 #pragma mark - Hook engine

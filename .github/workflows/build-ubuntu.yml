@@ -22,10 +22,9 @@ jobs:
         run: |
           set -euxo pipefail
           sudo apt-get update -y
-          sudo apt-get install -y clang lld llvm xz-utils curl
+          sudo apt-get install -y clang lld llvm xz-utils curl git cmake make libssl-dev
           clang --version
-          which ld64.lld || ls -l /usr/bin | grep -i lld | head
-          (command -v ldid >/dev/null 2>&1) || (sudo apt-get install -y ldid || echo "ldid not in apt")
+          ls -l /usr/bin | grep -i lld | head || true
 
       - name: Download iOS SDK
         run: |
@@ -33,45 +32,45 @@ jobs:
           mkdir -p sdk
           curl -fL --retry 3 -o sdk/iphoneos.sdk.tar.xz "$SDK_URL"
           tar -xJf sdk/iphoneos.sdk.tar.xz -C sdk
-          ls sdk
           SDK_DIR="$(find "$PWD/sdk" -maxdepth 1 -type d -name 'iPhoneOS*.sdk' | head -n1)"
           echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
           ls "$SDK_DIR" | head
 
-      - name: Compile slices
+      - name: Compile objects
         run: |
           set -euxo pipefail
-          mkdir -p build
           SDK="$SDK_DIR"
-          COMMON=(
-            -isysroot "$SDK"
-            -F "$SDK/System/Library/Frameworks"
-            -dynamiclib
-            -fobjc-arc
-            -O2
-            -I Sources
-            -Wl,-install_name,"@executable_path/Frameworks/${DYLIB_NAME}.dylib"
-            -framework UIKit
-            -framework Foundation
-            -framework QuartzCore
-            -framework CoreGraphics
-            Sources/ZYConfig.m
-            Sources/ZYLog.m
-            Sources/ZYChangelog.m
-            Sources/ZYSymbols.m
-            Sources/ZYSwiftMeta.m
-            Sources/ZYPremium.m
-            Sources/ZYUI.m
-            Sources/ZYMain.m
-          )
+          SOURCES=(Sources/ZYConfig.m Sources/ZYLog.m Sources/ZYChangelog.m Sources/ZYSymbols.m \
+                   Sources/ZYSwiftMeta.m Sources/ZYPremium.m Sources/ZYUI.m Sources/ZYMain.m)
           for ARCH in arm64 arm64e; do
-            echo "== compiling $ARCH =="
-            if ! clang -target "${ARCH}-apple-ios15.0" -fuse-ld=lld "${COMMON[@]}" -o "build/${DYLIB_NAME}.${ARCH}.dylib"; then
-              echo "::warning::${ARCH} slice failed"
-              exit 1
-            fi
+            mkdir -p "build/$ARCH"
+            for SRC in "${SOURCES[@]}"; do
+              OBJ="build/$ARCH/$(basename "${SRC%.m}").o"
+              clang -target "${ARCH}-apple-ios15.0" -isysroot "$SDK" \
+                -fobjc-arc -O2 -I Sources -c "$SRC" -o "$OBJ"
+            done
           done
-          ls -la build
+          ls -la build/arm64 build/arm64e | head -40
+
+      - name: Fix ADDEND relocation order (lld compatibility)
+        run: |
+          set -euxo pipefail
+          python3 scripts/fix_macho_relocs.py build/arm64/*.o build/arm64e/*.o
+
+      - name: Link slices with ld64.lld
+        run: |
+          set -euxo pipefail
+          SDK="$SDK_DIR"
+          for ARCH in arm64 arm64e; do
+            clang -target "${ARCH}-apple-ios15.0" -fuse-ld=lld \
+              -isysroot "$SDK" -F "$SDK/System/Library/Frameworks" \
+              -dynamiclib \
+              -Wl,-install_name,"@executable_path/Frameworks/${DYLIB_NAME}.dylib" \
+              -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+              "build/$ARCH"/*.o \
+              -o "build/${DYLIB_NAME}.${ARCH}.dylib"
+          done
+          ls -la build/*.dylib
 
       - name: Make fat binary
         run: |
@@ -80,12 +79,22 @@ jobs:
           $LIPO -create "build/${DYLIB_NAME}.arm64.dylib" "build/${DYLIB_NAME}.arm64e.dylib" \
             -output "build/${DYLIB_NAME}.dylib"
           $LIPO -info "build/${DYLIB_NAME}.dylib"
-          file "build/${DYLIB_NAME}.dylib" || true
 
-      - name: Ad-hoc sign (ldid if available)
+      - name: Ad-hoc sign
         run: |
           set -euxo pipefail
           DYLIB="build/${DYLIB_NAME}.dylib"
+          if ! command -v ldid >/dev/null 2>&1; then
+            sudo apt-get install -y ldid || true
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "building ldid from source"
+            git clone --depth 1 https://github.com/ldid/ldid.git /tmp/ldid
+            mkdir -p /tmp/ldid/build
+            cmake -S /tmp/ldid -B /tmp/ldid/build -DCMAKE_BUILD_TYPE=Release
+            cmake --build /tmp/ldid/build -j4
+            sudo cmake --install /tmp/ldid/build || sudo cp /tmp/ldid/build/ldid /usr/local/bin/ldid
+          fi
           if command -v ldid >/dev/null 2>&1; then
             ldid -S "$DYLIB"
             echo "signed with ldid"

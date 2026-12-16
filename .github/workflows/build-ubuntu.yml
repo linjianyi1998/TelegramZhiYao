@@ -86,11 +86,16 @@ jobs:
           if ! command -v ldid >/dev/null 2>&1; then
             git clone --depth 1 https://github.com/xerub/ldid.git /tmp/ldid || true
             if [ -d /tmp/ldid ]; then
+              sudo apt-get install -y libplist-dev || true
               if [ -f /tmp/ldid/CMakeLists.txt ]; then
                 cmake -S /tmp/ldid -B /tmp/ldid/build -DCMAKE_BUILD_TYPE=Release || true
                 cmake --build /tmp/ldid/build -j4 || true
-              else
-                make -C /tmp/ldid || true
+              fi
+              if [ ! -x /tmp/ldid/build/ldid ] && [ -f /tmp/ldid/make.sh ]; then
+                (cd /tmp/ldid && bash make.sh) || true
+              fi
+              if [ ! -x /tmp/ldid/build/ldid ]; then
+                g++ -O2 -std=c++11 -o /tmp/ldid/ldid /tmp/ldid/ldid.cpp -lcrypto || true
               fi
               for cand in /tmp/ldid/build/ldid /tmp/ldid/ldid; do
                 if [ -x "$cand" ]; then sudo cp "$cand" /usr/local/bin/ldid; break; fi

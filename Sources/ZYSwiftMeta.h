@@ -8,8 +8,14 @@
 
 #import <Foundation/Foundation.h>
 
-/// 是否已成功安装协议见证表补丁。
+/// 是否已成功定位并接管（定位到 AccountContextImpl.isPremium getter）。
 BOOL ZYAccountWitnessHookInstalled(void);
+
+/// getter 入口指令当前是否处于 `mov w0,#1` 补丁状态。
+BOOL ZYAccountWitnessGetterPatched(void);
+
+/// 按当前开关状态应用 / 还原 getter 代码补丁。
+void ZYAccountWitnessApplyState(void);
 
 /// 安装协议见证表补丁（幂等）。返回是否成功。
 BOOL ZYInstallAccountWitnessHook(void);

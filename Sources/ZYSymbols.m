@@ -465,6 +465,18 @@ static BOOL ZYBuiltinHook(void *targetAddr, void *replacement, void **originalOu
     return YES;
 }
 
+BOOL ZYWriteCodeWord(void *addr, uint32_t word) {
+    if (addr == NULL) {
+        return NO;
+    }
+    if (!ZYMakeWritable(addr, sizeof(uint32_t))) {
+        return NO;
+    }
+    memcpy(addr, &word, sizeof(word));
+    ZYRestoreExecutable(addr, sizeof(uint32_t));
+    return YES;
+}
+
 BOOL ZYHookFunction(void *target, void *replacement, void **originalOut) {
     if (target == NULL || replacement == NULL) {
         return NO;

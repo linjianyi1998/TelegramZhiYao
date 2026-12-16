@@ -9,9 +9,9 @@
 ### 新方案（`Sources/ZYSwiftMeta.m`）
 - 扫描主程序 `__swift5_proto` 全部协议一致性记录，按名称匹配 `AccountContextImpl : AccountContext`
 - 读取 witness 表，遍历 requirement 槽位，寻找 `ldrb w0,[x0,#imm]; ret` 形式的 Bool 存储属性 getter（`isPremium` / `isFrozen`），取字段偏移较小者（源码中 `isPremium` 声明在前）
-- 替换 witness 槽位为插件函数（按原槽位是否带 PAC 签名决定是否签名；保留原 getter 用于关闭开关时透传）
-- 生效时同时把实例上的 `isPremium` 字段写成 1，让内联读取该存储属性的代码也返回 true
-- 自检页新增：Swift 元数据段信息、一致性扫描条数、候选项与补丁结果
+- 不改 witness 表（避免 arm64e PAC 签名兼容问题），而是把该 getter 入口第一条指令原地改写为 `mov w0,#1`（`ret` 保持原样），函数体变成 `mov w0,#1; ret`：所有调用方都拿到 true；4 字节写入不会覆盖相邻函数，关闭开关时写回原指令
+- 监听配置变化通知，面板开关实时生效 / 还原
+- 自检页新增：Swift 元数据段信息、一致性扫描条数、候选项、getter 地址与字段偏移、补丁状态
 
 ## v1.0.1（2026-12-16）修复导出表解析 + 环境探测
 

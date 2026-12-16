@@ -8,7 +8,7 @@
 //     int32  Protocol;              // +0   -> ProtocolDescriptor
 //     int32  TypeRef;               // +4   -> Nominal Type ContextDescriptor（kind=0 直接引用）
 //     int32  WitnessTablePattern;   // +8   -> WitnessTable（__DATA_CONST）
-//     uint32 Flags;                 // +12  bits[5:3]=TypeReferenceKind, bits[0..]=其他标志
+//     uint32 Flags;                 // +12  bits[5:3]=TypeReferenceKind, 其它为标志位
 //   };
 //
 //   ProtocolDescriptor（继承 ContextDescriptor）:
@@ -20,18 +20,18 @@
 //     int32  AssociatedTypeNames;        // +20
 //
 //   WitnessTable: uintptr word[0] = conformance descriptor 指针；
-//                 word[1 + i] = 协议第 i 个 requirement 的 witness
-//                 （协议无继承时，按协议声明顺序一一对应；get/set 属性会占 getter/setter 两个 requirement）。
+//                 word[1 + i] = 协议第 i 个 requirement 的 witness（协议无继承，按声明顺序）。
 //
-// 定位思路：
-//   1. 扫描 __swift5_proto（每项是 4 字节相对偏移），按 Protocol/Type 名称匹配
+// 定位 + 接管思路（不修改 witness 表、不碰 ptrauth 签名）：
+//   1. 扫描 __swift5_proto（每项是 4 字节相对偏移），按名称匹配
 //      `AccountContext`: `AccountContextImpl` 的一致性记录；
 //   2. 在 witness 表中寻找形如 `ldrb w0, [x0, #imm]; ret` 的 Bool 存储属性 getter；
-//      协议中 Bool 属性只有 isPremium / isFrozen（immediateHasOngoingCall 是闭包计算属性，不是 ldrb 模式），
+//      协议中 Bool 属性只有 isPremium / isFrozen（immediateHasOngoingCall 是闭包计算属性，不是该模式），
 //      源码中 isPremium 声明在 isFrozen 之前，字段偏移更小，取偏移最小的候选；
-//   3. 将该 witness 槽位替换为我们的 C 函数（按原槽位是否带 PAC 签名决定是否签名），
-//      并在开启时顺手把实例上的 Bool 字段写为 1（让内联读取该存储属性的代码同样生效）；
-//   4. 关闭开关时透传原 getter（原样保留的带签名指针）。
+//   3. 直接把该 getter 入口第一条指令改写为 `mov w0, #1`（ret 保持原样），
+//      函数体变成 `mov w0,#1; ret`：所有调用方（witness 调用、直接调用、被内联的?) 都返回 true；
+//      关闭开关时把原指令写回（4 字节写入，不会覆盖相邻函数，不涉及 PAC）。
+//   4. 监听配置通知，实时切换补丁状态。
 
 #import "ZYSwiftMeta.h"
 #import "ZYCommon.h"
@@ -55,16 +55,19 @@ typedef struct {
     BOOL located;
 } ZYMetaImage;
 
-static BOOL gWitnessInstalled = NO;
+static BOOL gWitnessLocated = NO;
+static BOOL gGetterPatched = NO;
 static int gWitnessSlot = -1;
 static uint32_t gWitnessFieldOffset = 0;
-static uintptr_t gWitnessOrigRaw = 0;
 static uintptr_t gWitnessGetterAddr = 0;
+static uint32_t gWitnessGetterOrigWord = 0;
 static uint32_t gWitnessRequirementCount = 0;
 static NSUInteger gWitnessConformanceScanned = 0;
 static NSString *gWitnessSummary = nil;
+static NSLock *gWitnessLock = nil;
 
-typedef BOOL (*ZYBoolGetterFn)(void *);
+// ARM64: mov w0, #1
+static const uint32_t kZYMovW0One = 0x52800020u;
 
 static inline uint32_t ZYMetaReadU32(const uint8_t *p) {
     uint32_t v = 0;
@@ -100,15 +103,6 @@ static BOOL ZYInTextRange(const ZYMetaImage *img, const uint8_t *p, size_t minLe
     return YES;
 }
 
-static BOOL ZYNameEquals(const uint8_t *namePtr, const char *literal) {
-    if (namePtr == NULL || literal == NULL) {
-        return NO;
-    }
-    size_t n = strlen(literal);
-    return memcmp(namePtr, literal, n) == 0 && namePtr[n] == '\0';
-}
-
-// 判断上下文描述符是否为指定名称的 协议(kind=3) / 类(kind=4)
 static BOOL ZYDescriptorIsNamed(const ZYMetaImage *img, const uint8_t *desc, const char *literal, uint32_t requiredKind) {
     if (!ZYInTextRange(img, desc, 12)) {
         return NO;
@@ -127,7 +121,7 @@ static BOOL ZYDescriptorIsNamed(const ZYMetaImage *img, const uint8_t *desc, con
     if (!ZYInTextRange(img, namePtr, literalLen + 1)) {
         return NO;
     }
-    return ZYNameEquals(namePtr, literal);
+    return memcmp(namePtr, literal, literalLen) == 0 && namePtr[literalLen] == '\0';
 }
 
 static BOOL ZYLocateMetaSections(ZYMetaImage *img) {
@@ -181,7 +175,6 @@ static BOOL ZYLocateMetaSections(ZYMetaImage *img) {
     return img->located;
 }
 
-// 查询地址所在区域的保护属性；失败返回 NO。
 static BOOL ZYQueryRegionProtection(uintptr_t addr, vm_prot_t *outProt, vm_address_t *outRegionStart, vm_size_t *outRegionSize) {
     vm_address_t region = (vm_address_t)addr;
     vm_size_t regionSize = 0;
@@ -208,7 +201,6 @@ static BOOL ZYQueryRegionProtection(uintptr_t addr, vm_prot_t *outProt, vm_addre
     return YES;
 }
 
-// 校验 [addr, addr+len) 是否处于已映射可读区域
 static BOOL ZYRangeMappedReadable(uintptr_t addr, size_t len) {
     vm_prot_t prot = 0;
     vm_address_t regionStart = 0;
@@ -224,62 +216,39 @@ static BOOL ZYRangeMappedReadable(uintptr_t addr, size_t len) {
     return addr >= (uintptr_t)regionStart && end <= regionEnd;
 }
 
-// 写入一个 64 位指针字（自动保存/恢复页保护）
-static BOOL ZYWritePointerWord(void *addr, uint64_t value) {
-    size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
-    if (pageSize == 0) {
-        pageSize = 16384;
+// 根据开关把 getter 入口指令在 `mov w0,#1` 与原指令间切换
+static void ZYApplyGetterPatchLocked(BOOL active) {
+    if (!gWitnessLocated || gWitnessGetterAddr == 0) {
+        return;
     }
-    uintptr_t pageStart = (uintptr_t)addr & ~(uintptr_t)(pageSize - 1);
-    vm_prot_t origProt = VM_PROT_READ;
-    ZYQueryRegionProtection((uintptr_t)addr, &origProt, NULL, NULL);
-
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)pageStart, (vm_size_t)pageSize, FALSE,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        kr = vm_protect(mach_task_self(), (vm_address_t)pageStart, (vm_size_t)pageSize, FALSE,
-                        VM_PROT_READ | VM_PROT_WRITE);
+    BOOL want = active && ZYConfigBool(ZYKeyEnabled) && (ZYConfigBool(ZYKeyPremiumUnlock) || ZYConfigBool(ZYKeyUnlimitedPin));
+    if (want == gGetterPatched) {
+        return;
     }
-    if (kr != KERN_SUCCESS) {
-        ZYLog(@"[witness] vm_protect RW 失败 kr=%d @ %p", kr, addr);
-        return NO;
+    uint32_t word = want ? kZYMovW0One : gWitnessGetterOrigWord;
+    if (ZYWriteCodeWord((void *)gWitnessGetterAddr, word)) {
+        gGetterPatched = want;
+        ZYVerboseLog(@"[witness] getter 代码补丁 -> %@ (0x%08x)", want ? @"开启" : @"关闭", word);
+    } else {
+        ZYLog(@"[witness] 写入 getter 代码失败（代码页不可写）");
     }
-    memcpy(addr, &value, sizeof(value));
-    vm_protect(mach_task_self(), (vm_address_t)pageStart, (vm_size_t)pageSize, FALSE, origProt);
-    return YES;
 }
 
-static BOOL ZYInvokeSignedGetter(uintptr_t raw, void *selfPtr) {
-    union {
-        uintptr_t raw;
-        ZYBoolGetterFn fn;
-    } u;
-    u.raw = raw;
-    return u.fn(selfPtr);
-}
-
-// 替换后的 isPremium getter：
-//   开启时先把实例上的 Bool 存储字段置 1（让内联读取同样返回 true），再返回 YES；
-//   关闭时调用原 getter（原样保留的带 PAC 签名指针）。
-static BOOL ZYReplAccountIsPremium(void *selfPtr) {
-    if (ZYConfigBool(ZYKeyEnabled) && (ZYConfigBool(ZYKeyPremiumUnlock) || ZYConfigBool(ZYKeyUnlimitedPin))) {
-        if (selfPtr != NULL && gWitnessFieldOffset > 0 && gWitnessFieldOffset < 0x1000) {
-            uint8_t *field = (uint8_t *)selfPtr + gWitnessFieldOffset;
-            if (*field == 0) {
-                *field = 1;
-            }
-        }
-        return YES;
+void ZYAccountWitnessApplyState(void) {
+    if (gWitnessLock == nil) {
+        return;
     }
-    if (gWitnessOrigRaw != 0) {
-        return ZYInvokeSignedGetter(gWitnessOrigRaw, selfPtr);
-    }
-    return NO;
+    [gWitnessLock lock];
+    ZYApplyGetterPatchLocked(ZYConfigBool(ZYKeyPremiumUnlock) || ZYConfigBool(ZYKeyUnlimitedPin));
+    [gWitnessLock unlock];
 }
 
 BOOL ZYInstallAccountWitnessHook(void) {
-    if (gWitnessInstalled) {
+    if (gWitnessLocated) {
         return YES;
+    }
+    if (gWitnessLock == nil) {
+        gWitnessLock = [[NSLock alloc] init];
     }
     NSMutableString *summary = [NSMutableString string];
     ZYMetaImage img;
@@ -294,7 +263,6 @@ BOOL ZYInstallAccountWitnessHook(void) {
      img.swiftProto != NULL ? @"有" : @"无", (unsigned long)img.swiftProtoSize];
 
     const uint8_t *wtFound = NULL;
-    const uint8_t *protoFound = NULL;
     uint32_t foundReqs = 0;
     NSMutableArray<NSString *> *samples = [NSMutableArray array];
 
@@ -315,7 +283,6 @@ BOOL ZYInstallAccountWitnessHook(void) {
         if (!ZYInTextRange(&img, pDesc, 24) || !ZYInTextRange(&img, tDesc, 12)) {
             continue;
         }
-        // 协议描述符 kind 必须为 3，类型描述符 kind 必须为 4
         if ((ZYMetaReadU32(pDesc) & 0x1Fu) != 3 || (ZYMetaReadU32(tDesc) & 0x1Fu) != 4) {
             continue;
         }
@@ -332,13 +299,12 @@ BOOL ZYInstallAccountWitnessHook(void) {
                 char tb[64] = {0};
                 strlcpy(pb, (const char *)pn, sizeof(pb));
                 strlcpy(tb, (const char *)tn, sizeof(tb));
-                [samples addObject:[NSString stringWithFormat:@"%s : %s", tb, pb]];
+                [samples addObject:[NSString stringWithFormat:@"%s:%s", tb, pb]];
             }
         }
 
         if (isAccountImpl) {
             foundReqs = ZYMetaReadU32(pDesc + 16);
-            protoFound = pDesc;
             wtFound = (record + 8) + ZYMetaReadS32(record + 8);
             break;
         }
@@ -358,7 +324,7 @@ BOOL ZYInstallAccountWitnessHook(void) {
 
     size_t tableBytes = (size_t)(1 + foundReqs) * sizeof(uint64_t);
     if (!ZYRangeMappedReadable((uintptr_t)wtFound, tableBytes)) {
-        [summary appendFormat:@"witness 表地址 0x%lx 不可读（大小 %zu），放弃\n", (unsigned long)(uintptr_t)wtFound, tableBytes];
+        [summary appendFormat:@"witness 表地址 0x%lx 不可读，放弃\n", (unsigned long)(uintptr_t)wtFound];
         gWitnessSummary = [summary copy];
         ZYLog(@"[witness] witness 表地址不可读：%p", wtFound);
         return NO;
@@ -368,7 +334,6 @@ BOOL ZYInstallAccountWitnessHook(void) {
     NSMutableArray<NSString *> *candTexts = [NSMutableArray array];
     int bestSlot = -1;
     uint32_t bestImm = 0xFFFFFFFFu;
-    uintptr_t bestRaw = 0;
     uintptr_t bestFn = 0;
 
     for (uint32_t i = 0; i < foundReqs; i++) {
@@ -395,7 +360,6 @@ BOOL ZYInstallAccountWitnessHook(void) {
         if (imm < bestImm) {
             bestImm = imm;
             bestSlot = (int)i;
-            bestRaw = raw;
             bestFn = fn;
         }
     }
@@ -410,39 +374,40 @@ BOOL ZYInstallAccountWitnessHook(void) {
         return NO;
     }
 
-    typedef BOOL (*ZYReplFn)(void *);
-    union {
-        ZYReplFn f;
-        void *p;
-    } repl;
-    repl.f = ZYReplAccountIsPremium;
-
-    BOOL hadPAC = (bestRaw != bestFn);
-    uintptr_t newRaw = hadPAC ? ZYSignCodePointer(repl.p) : (uintptr_t)repl.p;
-    void *slotAddr = (void *)(uintptr_t)&words[1 + bestSlot];
-
-    if (!ZYWritePointerWord(slotAddr, (uint64_t)newRaw)) {
-        [summary appendFormat:@"写入 witness slot=%d 失败\n", bestSlot];
-        gWitnessSummary = [summary copy];
-        ZYLog(@"[witness] 写入 witness 表失败");
-        return NO;
-    }
-
     gWitnessSlot = bestSlot;
     gWitnessFieldOffset = bestImm;
-    gWitnessOrigRaw = bestRaw;
     gWitnessGetterAddr = bestFn;
-    gWitnessInstalled = YES;
+    gWitnessGetterOrigWord = ZYMetaReadU32((const uint8_t *)bestFn);
+    gWitnessLocated = YES;
 
-    [summary appendFormat:@"已补丁 witness slot=%d：getter=0x%lx，字段偏移=0x%x，PAC=%@，原指针=0x%lx\n",
-     bestSlot, (unsigned long)bestFn, bestImm, hadPAC ? @"有" : @"无", (unsigned long)bestRaw];
+    [summary appendFormat:@"已定位 isPremium getter=0x%lx（witness slot=%d，字段偏移=0x%x，原指令=0x%08x）\n",
+     (unsigned long)bestFn, bestSlot, bestImm, gWitnessGetterOrigWord];
+
+    // 注册配置变化监听：实时打补丁 / 还原指令
+    [[NSNotificationCenter defaultCenter] addObserverForName:ZY_CFG_NOTIFICATION
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(__unused NSNotification *note) {
+                                                      ZYAccountWitnessApplyState();
+                                                  }];
+
+    [gWitnessLock lock];
+    ZYApplyGetterPatchLocked(ZYConfigBool(ZYKeyPremiumUnlock) || ZYConfigBool(ZYKeyUnlimitedPin));
+    BOOL patched = gGetterPatched;
+    [gWitnessLock unlock];
+
+    [summary appendFormat:@"getter 入口指令改写：%@（mov w0,#1 替换 ldrb）\n", patched ? @"已生效" : @"未生效（代码页不可写或开关关闭）"];
     gWitnessSummary = [summary copy];
     ZYLog(@"[witness] %@", summary);
     return YES;
 }
 
 BOOL ZYAccountWitnessHookInstalled(void) {
-    return gWitnessInstalled;
+    return gWitnessLocated;
+}
+
+BOOL ZYAccountWitnessGetterPatched(void) {
+    return gGetterPatched;
 }
 
 NSString *ZYAccountWitnessHookSummary(void) {

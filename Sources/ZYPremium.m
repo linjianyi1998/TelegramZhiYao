@@ -457,7 +457,7 @@ NSString *ZYBuildDiagnostics(void) {
     [text appendString:@"\n[Swift 会员 Hook]\n"];
     [text appendFormat:@"EnginePeer.isPremium（导出符号）：%@\n", gEnginePeerHooked ? @"已挂钩" : @"未挂钩"];
     [text appendFormat:@"AccountContextImpl.isPremium（导出符号）：%@\n", gAccountContextHooked ? @"已挂钩" : @"未挂钩"];
-    [text appendFormat:@"AccountContextImpl.isPremium（协议见证表）：%@\n", ZYAccountWitnessHookInstalled() ? @"已接管" : @"未接管"];
+    [text appendFormat:@"AccountContextImpl.isPremium（协议见证表定位+代码补丁）：%@\n", ZYAccountWitnessHookInstalled() ? (ZYAccountWitnessGetterPatched() ? @"已接管（生效中）" : @"已定位（当前开关关闭）") : @"未接管"];
     [text appendString:ZYAccountWitnessHookSummary()];
     [text appendString:@"\n"];
     NSArray<NSString *> *swiftNames = ZYSwiftHookedSymbols();

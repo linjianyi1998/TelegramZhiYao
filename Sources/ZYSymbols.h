@@ -31,6 +31,9 @@ BOOL ZYProbeExecAlloc(void);
 /// 探测：主程序 __TEXT 首页能否被 vm_protect 成可写（测完立即恢复，不写入内容）。返回 kern_return_t。
 int ZYProbeCodePageWritable(void);
 
+/// 写入一个 32 位指令字到代码页（自动 vm_protect、恢复 RX 并刷新指令缓存）。需要可写代码页环境。
+BOOL ZYWriteCodeWord(void *addr, uint32_t word);
+
 /// 指针去签名（arm64e）。
 uintptr_t ZYStripPointer(const void *ptr);
 

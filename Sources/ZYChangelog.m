@@ -13,7 +13,7 @@ NSString *ZYChangelogText(void) {
         @"    之前所有导出表扫描 / ObjC 扫描 / 字节扫描 / 可写探测都扫错了镜像",
         @"",
         @"◆ 修复",
-        @"  · 新增 ZYMainImageHeader：遍历全部已加载镜像，在 .app/ 内、非 Frameworks、",
+        @"  · 新增 ZYMainImageHeader：遍历全部已加载镜像，在 .app/ 路径下、",
         @"    非 .dylib 的镜像里取 __TEXT 最大者作为真实 Telegram 主程序（几十 MB 级 vs 壳 96KB），",
         @"    兜底取任意非 dylib 最大镜像 / index 0",
         @"  · 导出表扫描、ObjC 类归属判断、__TEXT 可写探测、Swift 元数据字节扫描全部改用解析后的主程序",

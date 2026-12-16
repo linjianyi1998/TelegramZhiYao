@@ -91,8 +91,8 @@ const struct mach_header_64 *ZYMainImageHeader(void) {
     gMainResolved = YES;
 
     // 关键原则：不信任 index 0，也不盲信 _NSGetExecutablePath（可能存在启动壳 stub）。
-    // 在所有 .app/ 内、非 Frameworks、非 .dylib 的镜像里，取 __TEXT 最大者 —— 真实 Telegram 主程序
-    // 的 __TEXT 是几十 MB 级别，而启动壳/插件 dylib 只有几十~几百 KB。
+    // 在所有路径含 ".app/" 且非 .dylib 的镜像里，取 __TEXT 最大者 —— 真实 Telegram 主程序
+    // 的 __TEXT 是几十 MB 级别，而启动壳/框架/插件只有几十~几百 KB ~ 几 MB。
     uint32_t count = _dyld_image_count();
     int bestIdx = -1;
     uintptr_t bestSize = 0;
@@ -106,7 +106,7 @@ const struct mach_header_64 *ZYMainImageHeader(void) {
         if (ZYPathIsDylib(name)) {
             continue;
         }
-        if (strstr(name, ".app/") == NULL || strstr(name, "/Frameworks/") != NULL) {
+        if (strstr(name, ".app/") == NULL) {
             continue;
         }
         uintptr_t textSize = ZYTextSizeOfHeader((const struct mach_header_64 *)h);

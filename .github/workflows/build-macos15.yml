@@ -1,0 +1,74 @@
+name: Build TelegramZhiYao (macos-15)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DYLIB_NAME: TelegramZhiYao
+
+jobs:
+  build-dylib:
+    name: Build TelegramZhiYao.dylib (macos-15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile dylib (arm64 + arm64e)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          COMMON=(
+            -miphoneos-version-min=15.0
+            -isysroot "$SDK"
+            -dynamiclib
+            -fobjc-arc
+            -O2
+            -I Sources
+            -install_name "@executable_path/Frameworks/${DYLIB_NAME}.dylib"
+            -framework UIKit
+            -framework Foundation
+            -framework QuartzCore
+            -framework CoreGraphics
+            -o "build/${DYLIB_NAME}.dylib"
+            Sources/ZYConfig.m
+            Sources/ZYLog.m
+            Sources/ZYChangelog.m
+            Sources/ZYSymbols.m
+            Sources/ZYSwiftMeta.m
+            Sources/ZYPremium.m
+            Sources/ZYUI.m
+            Sources/ZYMain.m
+          )
+          if xcrun --sdk iphoneos clang -arch arm64 -arch arm64e "${COMMON[@]}"; then
+            echo "Built universal dylib (arm64 + arm64e)"
+          else
+            echo "::warning::arm64e slice build failed; falling back to arm64 only"
+            xcrun --sdk iphoneos clang -arch arm64 "${COMMON[@]}"
+          fi
+          lipo -info "build/${DYLIB_NAME}.dylib"
+
+      - name: Ad-hoc sign dylib
+        run: |
+          set -euo pipefail
+          DYLIB="build/${DYLIB_NAME}.dylib"
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || true
+          fi
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S "$DYLIB"
+          else
+            codesign --force --sign - "$DYLIB"
+          fi
+          file "$DYLIB"
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramZhiYao-dylib-alt
+          path: build/TelegramZhiYao.dylib
+          if-no-files-found: error

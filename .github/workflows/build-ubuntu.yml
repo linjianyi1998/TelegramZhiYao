@@ -79,28 +79,31 @@ jobs:
           file "build/${DYLIB_NAME}.dylib" || true
           echo "note: arm64-only build (arm64e requires Apple ld for ARM64_RELOC_AUTHENTICATED)"
 
-      - name: Ad-hoc sign
+      - name: Ad-hoc sign (best effort)
         run: |
-          set -euxo pipefail
+          set -x
           DYLIB="build/${DYLIB_NAME}.dylib"
           if ! command -v ldid >/dev/null 2>&1; then
-            sudo apt-get install -y ldid || true
-          fi
-          if ! command -v ldid >/dev/null 2>&1; then
-            echo "building ldid from source"
-            git clone --depth 1 https://github.com/ldid/ldid.git /tmp/ldid
-            mkdir -p /tmp/ldid/build
-            cmake -S /tmp/ldid -B /tmp/ldid/build -DCMAKE_BUILD_TYPE=Release
-            cmake --build /tmp/ldid/build -j4
-            sudo cmake --install /tmp/ldid/build || sudo cp /tmp/ldid/build/ldid /usr/local/bin/ldid
+            git clone --depth 1 https://github.com/xerub/ldid.git /tmp/ldid || true
+            if [ -d /tmp/ldid ]; then
+              if [ -f /tmp/ldid/CMakeLists.txt ]; then
+                cmake -S /tmp/ldid -B /tmp/ldid/build -DCMAKE_BUILD_TYPE=Release || true
+                cmake --build /tmp/ldid/build -j4 || true
+              else
+                make -C /tmp/ldid || true
+              fi
+              for cand in /tmp/ldid/build/ldid /tmp/ldid/ldid; do
+                if [ -x "$cand" ]; then sudo cp "$cand" /usr/local/bin/ldid; break; fi
+              done
+            fi
           fi
           if command -v ldid >/dev/null 2>&1; then
-            ldid -S "$DYLIB"
-            echo "signed with ldid"
+            ldid -S "$DYLIB" && echo "signed with ldid" || echo "::warning::ldid sign failed"
           else
             echo "::warning::ldid unavailable; dylib left unsigned"
           fi
           ls -la "$DYLIB"
+          exit 0
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4

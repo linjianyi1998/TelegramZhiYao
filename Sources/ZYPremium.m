@@ -216,8 +216,8 @@ static void ZYInstallSwiftPremiumHooks(void) {
 
 static BOOL ZYClassBelongsMainImage(Class cls) {
     const char *image = class_getImageName(cls);
-    const char *mainImage = _dyld_get_image_name(0);
-    if (image == NULL || mainImage == NULL) {
+    const char *mainImage = ZYMainImagePathCString();
+    if (image == NULL || mainImage == NULL || mainImage[0] == '\0') {
         return NO;
     }
     return strcmp(image, mainImage) == 0;
@@ -435,6 +435,12 @@ NSString *ZYBuildDiagnostics(void) {
      info[@"CFBundleVersion"] ?: @"?"];
     [text appendFormat:@"Bundle：%@\n", bundle.bundleIdentifier ?: @"?"];
     [text appendFormat:@"进程：pid=%d  %@\n", getpid(), NSProcessInfo.processInfo.processName];
+
+    [text appendString:@"\n[镜像定位]\n"];
+    const char *mainPath = ZYMainImagePathCString();
+    NSString *mainBase = mainPath[0] ? [[NSString stringWithUTF8String:mainPath] lastPathComponent] : @"（未解析到）";
+    [text appendFormat:@"主程序镜像：#%d %@\n", ZYMainImageIndex(), mainBase];
+    [text appendFormat:@"关键镜像：%@\n", ZYImagesSummary()];
 
     [text appendString:@"\n[注入环境]\n"];
     [text appendFormat:@"MSHookFunction：%@\n", ZYMSHookAvailable() ? @"可用（ElleKit/Substrate）" : @"不可用"];

@@ -5,6 +5,7 @@
 #import "ZYLog.h"
 #import "ZYPremium.h"
 #import "ZYUI.h"
+#import "ZYSymbols.h"
 #import <UIKit/UIKit.h>
 #import <unistd.h>
 #import <sys/utsname.h>
@@ -64,6 +65,9 @@ __attribute__((constructor)) static void ZYTelegramZhiYaoInit(void) {
                 ZYLog(@"设备：%@ (%@) · %@ %@ · Telegram %@ (%@)",
                       device.model, ZYDeviceMachine(), device.systemName, device.systemVersion,
                       info[@"CFBundleShortVersionString"] ?: @"?", info[@"CFBundleVersion"] ?: @"?");
+                const char *mainPath = ZYMainImagePathCString();
+                ZYLog(@"主程序镜像：#%d %@", ZYMainImageIndex(),
+                      mainPath[0] ? [[NSString stringWithUTF8String:mainPath] lastPathComponent] : @"（未解析到）");
                 ZYInstallPremiumHooks();
                 ZYObserveAndScheduleOverlay();
             }

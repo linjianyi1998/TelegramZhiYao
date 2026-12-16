@@ -151,7 +151,8 @@ static BOOL ZYAddrReadable(const uint8_t *p, size_t minLen) {
 
 static BOOL ZYCollectSegments(ZYMetaImage *img) {
     memset(img, 0, sizeof(*img));
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    // 不信任 _dyld_get_image_header(0)：实测注入环境下 index 0 是插件 dylib 自己，改用解析出的主程序镜像
+    const struct mach_header_64 *mh = ZYMainImageHeader();
     if (mh == NULL || mh->magic != MH_MAGIC_64) {
         return NO;
     }

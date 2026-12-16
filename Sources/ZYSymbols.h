@@ -5,6 +5,18 @@
 #define ZY_SYMBOLS_H
 
 #import <Foundation/Foundation.h>
+#import <mach-o/loader.h>
+
+/// 解析真正的 Telegram 主程序镜像（不信任 index 0：实测注入环境下 index 0 是插件 dylib 自己）。
+/// 依据 _NSGetExecutablePath 与 .app/ 路径匹配，兜底按 basename == "Telegram" 找最大 __TEXT 的镜像。
+const struct mach_header_64 *ZYMainImageHeader(void);
+
+/// 解析出的主程序镜像路径与 dyld 索引（诊断用）。
+const char *ZYMainImagePathCString(void);
+int ZYMainImageIndex(void);
+
+/// 自检用的关键镜像列表文本（#idx 名字 __TEXT 大小）。
+NSString *ZYImagesSummary(void);
 
 /// 扫描主程序（Telegram 可执行文件）导出表，返回 @{@"name": NSString, @"addr": NSNumber}。
 /// requiredSubstrings 非空时，符号名必须同时包含全部子串才返回；为空则返回全部（上限 maxCount，0 表示不限制）。

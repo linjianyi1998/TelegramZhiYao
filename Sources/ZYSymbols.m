@@ -12,6 +12,7 @@
 #import <mach/mach.h>
 #import <dlfcn.h>
 #import <string.h>
+#import <strings.h>
 #import <stdlib.h>
 #import <sys/mman.h>
 #import <unistd.h>
@@ -50,8 +51,139 @@ static uint64_t ZYSignBranchPointer(void *ptr) {
 
 #pragma mark - Main image helpers
 
+static uintptr_t ZYTextSizeOfHeader(const struct mach_header_64 *mh) {
+    if (mh == NULL || mh->magic != MH_MAGIC_64) {
+        return 0;
+    }
+    const struct load_command *lc = (const struct load_command *)((const uint8_t *)mh + sizeof(struct mach_header_64));
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__TEXT") == 0) {
+                return (uintptr_t)seg->vmsize;
+            }
+        }
+        if (lc->cmdsize == 0) {
+            break;
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    return 0;
+}
+
+static BOOL ZYPathIsDylib(const char *path) {
+    if (path == NULL) {
+        return YES;
+    }
+    size_t len = strlen(path);
+    return len >= 6 && strcasecmp(path + len - 6, ".dylib") == 0;
+}
+
+static const struct mach_header_64 *gResolvedMainHeader = NULL;
+static char gResolvedMainPath[1024] = {0};
+static int gResolvedMainIndex = -1;
+static BOOL gMainResolved = NO;
+
+const struct mach_header_64 *ZYMainImageHeader(void) {
+    if (gMainResolved) {
+        return gResolvedMainHeader;
+    }
+    gMainResolved = YES;
+
+    // 关键原则：不信任 index 0，也不盲信 _NSGetExecutablePath（可能存在启动壳 stub）。
+    // 在所有 .app/ 内、非 Frameworks、非 .dylib 的镜像里，取 __TEXT 最大者 —— 真实 Telegram 主程序
+    // 的 __TEXT 是几十 MB 级别，而启动壳/插件 dylib 只有几十~几百 KB。
+    uint32_t count = _dyld_image_count();
+    int bestIdx = -1;
+    uintptr_t bestSize = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        const struct mach_header *h = _dyld_get_image_header(i);
+        if (name == NULL || h == NULL || h->magic != MH_MAGIC_64) {
+            continue;
+        }
+        if (ZYPathIsDylib(name)) {
+            continue;
+        }
+        if (strstr(name, ".app/") == NULL || strstr(name, "/Frameworks/") != NULL) {
+            continue;
+        }
+        uintptr_t textSize = ZYTextSizeOfHeader((const struct mach_header_64 *)h);
+        if (textSize > bestSize) {
+            bestSize = textSize;
+            bestIdx = (int)i;
+        }
+    }
+
+    // 兜底 1：任意非 dylib 镜像里 __TEXT 最大者
+    if (bestIdx < 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            const char *name = _dyld_get_image_name(i);
+            const struct mach_header *h = _dyld_get_image_header(i);
+            if (name == NULL || h == NULL || h->magic != MH_MAGIC_64 || ZYPathIsDylib(name)) {
+                continue;
+            }
+            uintptr_t textSize = ZYTextSizeOfHeader((const struct mach_header_64 *)h);
+            if (textSize > bestSize) {
+                bestSize = textSize;
+                bestIdx = (int)i;
+            }
+        }
+    }
+
+    // 兜底 2：index 0
+    if (bestIdx < 0) {
+        const struct mach_header *h = _dyld_get_image_header(0);
+        if (h != NULL && h->magic == MH_MAGIC_64) {
+            bestIdx = 0;
+        }
+    }
+
+    if (bestIdx >= 0) {
+        gResolvedMainHeader = (const struct mach_header_64 *)_dyld_get_image_header((uint32_t)bestIdx);
+        gResolvedMainIndex = bestIdx;
+        const char *p = _dyld_get_image_name((uint32_t)bestIdx);
+        if (p != NULL) {
+            strlcpy(gResolvedMainPath, p, sizeof(gResolvedMainPath));
+        }
+    }
+    return gResolvedMainHeader;
+}
+
+const char *ZYMainImagePathCString(void) {
+    ZYMainImageHeader();
+    return gResolvedMainPath;
+}
+
+int ZYMainImageIndex(void) {
+    ZYMainImageHeader();
+    return gResolvedMainIndex;
+}
+
+NSString *ZYImagesSummary(void) {
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count && items.count < 14; i++) {
+        const char *name = _dyld_get_image_name(i);
+        const struct mach_header *h = _dyld_get_image_header(i);
+        if (name == NULL || h == NULL || h->magic != MH_MAGIC_64) {
+            continue;
+        }
+        BOOL interesting = (strstr(name, ".app/") != NULL) || (strstr(name, "Telegram") != NULL);
+        if (!interesting) {
+            continue;
+        }
+        uintptr_t textSize = ZYTextSizeOfHeader((const struct mach_header_64 *)h);
+        NSString *nsName = [NSString stringWithUTF8String:name];
+        NSString *base = [nsName lastPathComponent];
+        [items addObject:[NSString stringWithFormat:@"#%u %@ __TEXT=0x%lx", i, base, (unsigned long)textSize]];
+    }
+    return items.count > 0 ? [items componentsJoinedByString:@" | "] : @"（无 .app/ 或 Telegram 相关镜像）";
+}
+
 static const struct mach_header_64 *ZYMainHeader(void) {
-    return (const struct mach_header_64 *)_dyld_get_image_header(0);
+    return ZYMainImageHeader();
 }
 
 static uintptr_t ZYMainTextSize(void) {

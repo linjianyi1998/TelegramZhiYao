@@ -5,6 +5,22 @@
 
 NSString *ZYChangelogText(void) {
     NSArray<NSString *> *lines = @[
+        @"【v1.0.3】2026-12-16  改为纯字节扫描定位 Swift 一致性（不依赖 section 名）",
+        @"",
+        @"◆ 背景",
+        @"  · v1.0.2 在 Telegram 13.2 真机上报「未找到 __TEXT / __swift5_proto」，",
+        @"    按 section 名查找的方式在新版二进制上没匹配到",
+        @"",
+        @"◆ 新定位方式（ZYSwiftMeta.m）",
+        @"  · 不再依赖段名/节名：直接扫描主程序所有可读段",
+        @"  · 扫「AccountContextImpl\\0」字符串 → 反查指向它的类型描述符（kind=4）",
+        @"  · 扫所有 4 字节对齐位置找「相对指针指向该类型描述符」的记录（TypeRef 字段），",
+        @"    验证 Protocol 相对指针指向 kind=3 且名为 AccountContext 的描述符",
+        @"  · 读取 witness 表、要求数，沿用 v1.0.2 的 Bool getter 候选识别与",
+        @"    `mov w0,#1` 原地指令补丁",
+        @"  · 自检页输出主程序各段大小、__swift5_types/proto 是否存在、字符串命中数、",
+        @"    类型描述符数、候选记录数，便于继续排查",
+        @"",
         @"【v1.0.2】2026-12-16  导出表被剥离时的主方案：Swift 协议见证表补丁",
         @"",
         @"◆ 背景",

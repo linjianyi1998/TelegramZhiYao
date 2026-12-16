@@ -132,6 +132,9 @@ A：看自检页「注入环境」：若 `MSHookFunction 不可用` 且 `__TEXT 
 **Q：更新日志里的「v1.0.2 协议见证表定位」是什么？**
 A：实测 App Store 版 Telegram 13.2 主程序**导出表已剥离**（导出符号总数只有 1 个），靠符号名找不到任何 Swift 函数；但 v1.0.1 探测显示 TrollStore/TrollFools 环境可写 `__TEXT`。因此 v1.0.2 改为解析 Swift 元数据：扫 `__swift5_proto` 找到 `AccountContextImpl : AccountContext` 一致性记录 → 读 witness 表槽位 → 识别 `ldrb w0,[x0,#imm]; ret` 形式的 Bool getter 候选（取字段偏移最小的 `isPremium`）→ 把该 getter 入口第一条指令原地改写为 `mov w0,#1`（后续原 `ret` 保持，函数变成返回 true）。开关关闭时把原指令写回；所有修改只在内存中，重启 Telegram 即复原。
 
+**Q：v1.0.3 为什么改成「纯字节扫描」？**
+A：v1.0.2 在 Telegram 13.2 真机上报「未找到 __TEXT / __swift5_proto」，说明新版二进制按 section 名匹配不到。v1.0.3 不再依赖段名/节名：直接扫描主程序所有可读段，找 `AccountContextImpl\0` 字符串 → 反查指向它的类型描述符（kind=4）→ 扫描所有 4 字节对齐位置找「相对指针指向该类型描述符」的一致性记录（TypeRef 字段）→ 验证 Protocol 相对指针指向 kind=3 且名为 `AccountContext` 的描述符 → 读 witness 表。自检页会打印主程序各段大小、`__swift5_types`/`__swift5_proto` 是否存在、字符串命中数、类型描述符数、候选记录数。
+
 **Q：为什么置顶还是最多 5 个？**
 A：服务器校验。即使本地伪装会员成功，免费账号的第 6 个置顶请求也会被服务端以 `PINNED_DIALOGS_TOO_MUCH` 拒绝；
 请使用「聊天文件夹 / 归档置顶」（每文件夹 100 个），或订阅官方 Premium（主列表 10 个）。

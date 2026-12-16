@@ -129,6 +129,9 @@ Sources/
 **Q：打开后自检页显示「Swift 会员 Hook：未挂钩」？**
 A：看自检页「注入环境」：若 `MSHookFunction 不可用` 且 `__TEXT 可写探测：失败`，说明当前注入环境（未越狱的 TrollFools 注入）不允许改写主程序代码页，此时 Swift 层 Hook 无法安装，ObjC 层、付费墙拦截与面板照常工作；若导出表里查不到 `EnginePeer` / `isPremium` 符号，把「复制自检信息」的内容发到 Issues，我按实际导出符号适配（v1.0.1 已修复导出表遍历算法，可正确列出符号总数与命中项）。
 
+**Q：更新日志里的「v1.0.2 协议见证表定位」是什么？**
+A：实测 App Store 版 Telegram 13.2 主程序**导出表已剥离**（导出符号总数只有 1 个），靠符号名找不到任何 Swift 函数；但 v1.0.1 探测显示 TrollStore/TrollFools 环境可写 `__TEXT`。因此 v1.0.2 改为解析 Swift 元数据：扫 `__swift5_proto` 找到 `AccountContextImpl : AccountContext` 一致性记录 → 读 witness 表槽位 → 识别 `ldrb w0,[x0,#imm]; ret` 形式的 Bool getter 候选（取字段偏移最小的 `isPremium`）→ 把该 getter 入口第一条指令原地改写为 `mov w0,#1`（后续原 `ret` 保持，函数变成返回 true）。开关关闭时把原指令写回；所有修改只在内存中，重启 Telegram 即复原。
+
 **Q：为什么置顶还是最多 5 个？**
 A：服务器校验。即使本地伪装会员成功，免费账号的第 6 个置顶请求也会被服务端以 `PINNED_DIALOGS_TOO_MUCH` 拒绝；
 请使用「聊天文件夹 / 归档置顶」（每文件夹 100 个），或订阅官方 Premium（主列表 10 个）。

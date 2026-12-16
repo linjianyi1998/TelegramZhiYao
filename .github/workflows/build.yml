@@ -50,6 +50,7 @@ jobs:
             -framework UIKit
             -framework Foundation
             -framework QuartzCore
+            -framework CoreGraphics
             -o "build/${DYLIB_NAME}.dylib"
             Sources/ZYConfig.m
             Sources/ZYLog.m

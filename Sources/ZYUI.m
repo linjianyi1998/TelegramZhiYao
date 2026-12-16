@@ -112,7 +112,7 @@ static UIColor *ZYTextSecondaryColor(void) {
         center.x = MAX(27.0 + 6.0, MIN(center.x, size.width - 27.0 - 6.0));
         center.y = MAX(27.0 + 60.0, MIN(center.y, size.height - 27.0 - 40.0));
         button.center = center;
-        [gesture setTranslation:CGPointZero inView:self.view];
+        [gesture setTranslation:CGPointMake(0.0, 0.0) inView:self.view];
     } else if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
         CGFloat margin = 12.0;
         CGFloat targetX = (button.center.x < size.width / 2.0) ? (margin + 27.0) : (size.width - margin - 27.0);

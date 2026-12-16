@@ -16,6 +16,6 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = TelegramZhiYao
 TelegramZhiYao_FILES = $(wildcard Sources/*.m)
 TelegramZhiYao_CFLAGS = -fobjc-arc -O2 -I Sources
-TelegramZhiYao_FRAMEWORKS = UIKit Foundation QuartzCore
+TelegramZhiYao_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics
 
 include $(THEOS_MAKE_PATH)/tweak.mk

@@ -42,7 +42,7 @@ jobs:
           SDK="$SDK_DIR"
           SOURCES=(Sources/ZYConfig.m Sources/ZYLog.m Sources/ZYChangelog.m Sources/ZYSymbols.m \
                    Sources/ZYSwiftMeta.m Sources/ZYPremium.m Sources/ZYUI.m Sources/ZYMain.m)
-          for ARCH in arm64 arm64e; do
+          for ARCH in arm64; do
             mkdir -p "build/$ARCH"
             for SRC in "${SOURCES[@]}"; do
               OBJ="build/$ARCH/$(basename "${SRC%.m}").o"
@@ -89,7 +89,7 @@ jobs:
         run: |
           set -euxo pipefail
           SDK="$SDK_DIR"
-          for ARCH in arm64 arm64e; do
+          for ARCH in arm64; do
             clang -target "${ARCH}-apple-ios15.0" -fuse-ld=lld \
               -isysroot "$SDK" -F "$SDK/System/Library/Frameworks" \
               -dynamiclib \
@@ -103,10 +103,9 @@ jobs:
       - name: Make fat binary
         run: |
           set -euxo pipefail
-          if command -v llvm-lipo >/dev/null 2>&1; then LIPO=llvm-lipo; else LIPO=lipo; fi
-          $LIPO -create "build/${DYLIB_NAME}.arm64.dylib" "build/${DYLIB_NAME}.arm64e.dylib" \
-            -output "build/${DYLIB_NAME}.dylib"
-          $LIPO -info "build/${DYLIB_NAME}.dylib"
+          cp "build/${DYLIB_NAME}.arm64.dylib" "build/${DYLIB_NAME}.dylib"
+          file "build/${DYLIB_NAME}.dylib" || true
+          echo "note: arm64-only build (arm64e requires Apple ld for ARM64_RELOC_AUTHENTICATED)"
 
       - name: Ad-hoc sign
         run: |

@@ -1,0 +1,102 @@
+name: Build TelegramZhiYao (ubuntu cross)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DYLIB_NAME: TelegramZhiYao
+  SDK_URL: https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz
+
+jobs:
+  build-dylib:
+    name: Build TelegramZhiYao.dylib (ubuntu cross-compile)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y clang lld llvm xz-utils curl
+          clang --version
+          which ld64.lld || ls -l /usr/bin | grep -i lld | head
+          (command -v ldid >/dev/null 2>&1) || (sudo apt-get install -y ldid || echo "ldid not in apt")
+
+      - name: Download iOS SDK
+        run: |
+          set -euxo pipefail
+          mkdir -p sdk
+          curl -fL --retry 3 -o sdk/iphoneos.sdk.tar.xz "$SDK_URL"
+          tar -xJf sdk/iphoneos.sdk.tar.xz -C sdk
+          ls sdk
+          SDK_DIR="$(find "$PWD/sdk" -maxdepth 1 -type d -name 'iPhoneOS*.sdk' | head -n1)"
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+          ls "$SDK_DIR" | head
+
+      - name: Compile slices
+        run: |
+          set -euxo pipefail
+          mkdir -p build
+          SDK="$SDK_DIR"
+          COMMON=(
+            -isysroot "$SDK"
+            -F "$SDK/System/Library/Frameworks"
+            -dynamiclib
+            -fobjc-arc
+            -O2
+            -I Sources
+            -Wl,-install_name,"@executable_path/Frameworks/${DYLIB_NAME}.dylib"
+            -framework UIKit
+            -framework Foundation
+            -framework QuartzCore
+            -framework CoreGraphics
+            Sources/ZYConfig.m
+            Sources/ZYLog.m
+            Sources/ZYChangelog.m
+            Sources/ZYSymbols.m
+            Sources/ZYSwiftMeta.m
+            Sources/ZYPremium.m
+            Sources/ZYUI.m
+            Sources/ZYMain.m
+          )
+          for ARCH in arm64 arm64e; do
+            echo "== compiling $ARCH =="
+            if ! clang -target "${ARCH}-apple-ios15.0" -fuse-ld=lld "${COMMON[@]}" -o "build/${DYLIB_NAME}.${ARCH}.dylib"; then
+              echo "::warning::${ARCH} slice failed"
+              exit 1
+            fi
+          done
+          ls -la build
+
+      - name: Make fat binary
+        run: |
+          set -euxo pipefail
+          if command -v llvm-lipo >/dev/null 2>&1; then LIPO=llvm-lipo; else LIPO=lipo; fi
+          $LIPO -create "build/${DYLIB_NAME}.arm64.dylib" "build/${DYLIB_NAME}.arm64e.dylib" \
+            -output "build/${DYLIB_NAME}.dylib"
+          $LIPO -info "build/${DYLIB_NAME}.dylib"
+          file "build/${DYLIB_NAME}.dylib" || true
+
+      - name: Ad-hoc sign (ldid if available)
+        run: |
+          set -euxo pipefail
+          DYLIB="build/${DYLIB_NAME}.dylib"
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S "$DYLIB"
+            echo "signed with ldid"
+          else
+            echo "::warning::ldid unavailable; dylib left unsigned"
+          fi
+          ls -la "$DYLIB"
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TelegramZhiYao-dylib-ubuntu
+          path: build/TelegramZhiYao.dylib
+          if-no-files-found: error

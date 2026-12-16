@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.0.2（2026-12-16）导出表被剥离时的主方案：Swift 协议见证表补丁
+
+### 背景
+- 实测 App Store 版 Telegram 13.2 主程序导出表已剥离（导出符号总数仅 1 个），无法靠符号名定位 Swift 函数
+- 但本机 TrollStore/TrollFools 环境允许改写 `__TEXT`（v1.0.1 探测：`__TEXT 可写探测：成功`、`mmap RWX：可用`）
+
+### 新方案（`Sources/ZYSwiftMeta.m`）
+- 扫描主程序 `__swift5_proto` 全部协议一致性记录，按名称匹配 `AccountContextImpl : AccountContext`
+- 读取 witness 表，遍历 requirement 槽位，寻找 `ldrb w0,[x0,#imm]; ret` 形式的 Bool 存储属性 getter（`isPremium` / `isFrozen`），取字段偏移较小者（源码中 `isPremium` 声明在前）
+- 替换 witness 槽位为插件函数（按原槽位是否带 PAC 签名决定是否签名；保留原 getter 用于关闭开关时透传）
+- 生效时同时把实例上的 `isPremium` 字段写成 1，让内联读取该存储属性的代码也返回 true
+- 自检页新增：Swift 元数据段信息、一致性扫描条数、候选项与补丁结果
+
 ## v1.0.1（2026-12-16）修复导出表解析 + 环境探测
 
 ### 关键修复

@@ -9,6 +9,7 @@
 #import "ZYCommon.h"
 #import "ZYLog.h"
 #import "ZYSymbols.h"
+#import "ZYSwiftMeta.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
@@ -205,6 +206,10 @@ static void ZYInstallSwiftPremiumHooks(void) {
         ZYVerboseLog(@"[swift] 导出表 isPremium getter 共 %lu 个，例如：%@",
                      (unsigned long)allGetters.count, [names componentsJoinedByString:@", "]);
     }
+
+    // 4. 导出表被剥离时的主方案：Swift 协议见证表补丁
+    BOOL witnessOK = ZYInstallAccountWitnessHook();
+    ZYLog(@"[swift] 协议见证表补丁：%@", witnessOK ? @"成功（AccountContextImpl.isPremium 已接管）" : @"未安装");
 }
 
 #pragma mark - ObjC runtime sweep
@@ -402,7 +407,7 @@ void ZYInstallPremiumHooks(void) {
 }
 
 BOOL ZYSwiftPremiumHooked(void) {
-    return gEnginePeerHooked || gAccountContextHooked;
+    return gEnginePeerHooked || gAccountContextHooked || ZYAccountWitnessHookInstalled();
 }
 
 NSArray<NSString *> *ZYSwiftHookedSymbols(void) {
@@ -450,8 +455,11 @@ NSString *ZYBuildDiagnostics(void) {
     [text appendFormat:@"isPremium getter(Sbvg) 符号：%lu 个\n", (unsigned long)gExportPremiumGetterCount];
 
     [text appendString:@"\n[Swift 会员 Hook]\n"];
-    [text appendFormat:@"EnginePeer.isPremium：%@\n", gEnginePeerHooked ? @"已挂钩" : @"未挂钩"];
-    [text appendFormat:@"AccountContextImpl.isPremium：%@\n", gAccountContextHooked ? @"已挂钩" : @"未挂钩"];
+    [text appendFormat:@"EnginePeer.isPremium（导出符号）：%@\n", gEnginePeerHooked ? @"已挂钩" : @"未挂钩"];
+    [text appendFormat:@"AccountContextImpl.isPremium（导出符号）：%@\n", gAccountContextHooked ? @"已挂钩" : @"未挂钩"];
+    [text appendFormat:@"AccountContextImpl.isPremium（协议见证表）：%@\n", ZYAccountWitnessHookInstalled() ? @"已接管" : @"未接管"];
+    [text appendString:ZYAccountWitnessHookSummary()];
+    [text appendString:@"\n"];
     NSArray<NSString *> *swiftNames = ZYSwiftHookedSymbols();
     for (NSString *name in swiftNames) {
         [text appendFormat:@"  ✓ %@\n", name];

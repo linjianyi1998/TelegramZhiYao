@@ -34,4 +34,7 @@ int ZYProbeCodePageWritable(void);
 /// 指针去签名（arm64e）。
 uintptr_t ZYStripPointer(const void *ptr);
 
+/// 给代码指针做 ptrauth 签名（arm64e，key=asia，diversity=0；非 arm64e 原样返回）。
+uintptr_t ZYSignCodePointer(void *fn);
+
 #endif

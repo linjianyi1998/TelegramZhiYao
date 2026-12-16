@@ -32,6 +32,14 @@ uintptr_t ZYStripPointer(const void *ptr) {
 #endif
 }
 
+uintptr_t ZYSignCodePointer(void *fn) {
+#ifdef ZY_HAS_PTRAUTH
+    return (uintptr_t)ptrauth_sign_unauthenticated(fn, ptrauth_key_asia, 0);
+#else
+    return (uintptr_t)fn;
+#endif
+}
+
 static uint64_t ZYSignBranchPointer(void *ptr) {
 #ifdef ZY_HAS_PTRAUTH
     return (uint64_t)ptrauth_sign_unauthenticated(ptr, ptrauth_key_asia, 0);

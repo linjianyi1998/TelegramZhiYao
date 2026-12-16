@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.0.5（2026-12-16）修正 Swift 类描述符 kind（Class=16 不是 4）+ 逐框架扫描
+
+### 关键发现（v1.0.4 自检）
+- Telegram 13.2 为多框架结构：`Telegram`（96KB 壳）、`MtProtoKitFramework`、`SwiftSignalKitFramework`、`PostboxFramework`、`TelegramCoreFramework`、`TelegramUIFramework`（103MB）等，`AccountContextImpl : AccountContext` 一致性位于其中一个框架
+- Swift ABI `ContextDescriptorKind`：Module=0, Extension=1, Anonymous=2, Protocol=3, OpaqueType=4, **Type_First=16, Class=16**, Struct=17, Enum=18 —— v1.0.4 把 Class 当成 4（实际是 OpaqueType），导致类描述符恒为 0
+
+### 修复
+- Class kind 改为 16（Type_First），Protocol kind 仍为 3
+- 一致性定位改为逐个扫描 `.app/` 内所有非 `.dylib` 镜像（壳 + 各框架），命中即止；每个框架输出 types/proto 段大小、proto 扫描条数、字符串命中数、类描述符数、候选记录数与命中状态
+- 找到后沿用 Bool getter 候选识别（`ldrb w0,[x0,#imm]; ret`）与 `mov w0,#1` 原地指令补丁
+
 ## v1.0.4（2026-12-16）修复主程序镜像解析（不再信任 `_dyld_get_image_header(0)`）
 
 ### 关键发现

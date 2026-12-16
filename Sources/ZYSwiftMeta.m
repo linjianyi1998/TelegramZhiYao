@@ -1,30 +1,32 @@
 // ZYSwiftMeta.m
 //
-// 背景：App Store 版 Telegram 的主程序导出表是剥离的（导出符号总数只有 1 个），
-// 无法通过符号名/导出表定位 Swift 函数。但 Swift 元数据仍在。
+// 背景（v1.0.5 实测结论）：
+//   · Telegram 13.2（iOS 16.4.1 版）被拆成多个动态框架：
+//     Telegram（96KB 壳）、MtProtoKitFramework、SwiftSignalKitFramework、PostboxFramework、
+//     TelegramCoreFramework（12MB）、TelegramUIFramework（103MB）……
+//     AccountContextImpl : AccountContext 一致性位于其中一个框架（通常 TelegramUIFramework）。
+//   · 主程序导出表已剥离（符号总数 0），只能靠 Swift 元数据定位。
+//   · Swift ABI 的 ContextDescriptorKind（新版）：Module=0, Extension=1, Anonymous=2,
+//     Protocol=3, OpaqueType=4, Type_First=16, Class=16, Struct=17, Enum=18。
+//     ⚠ 类描述符的 kind 是 16，不是 4（v1.0.4 就错在这里）。
 //
-// v1.0.3 起不再依赖 `__swift5_proto` 段名（实测 Telegram 13.2 上按段名找不到），
-// 改为直接扫描主程序所有可读段里的 Swift 元数据字节：
-//
-//   1. 扫字符串 "AccountContextImpl"（类名）出现位置；
-//   2. 找类型上下文描述符：某 4 字节对齐位置 flags&0x1F == 4(Class)，
-//      且 +8 处的相对指针（相对 +8 字段自身）指向该字符串；
-//   3. 找一致性记录 ProtocolConformanceDescriptor：
-//        +0  相对指针 -> ProtocolDescriptor（kind=3，名字为 "AccountContext"）
-//        +4  相对指针 -> 上面的类型描述符（TypeRef，flags bits[5:3]=0 直接类型）
-//        +8  相对指针 -> WitnessTable
-//        +12 Flags
-//      做法：扫所有 4 字节对齐位置，若 pos + *(int32*)pos == 类型描述符地址，
-//      则 pos-4 即候选记录起点，验证 Protocol 指向 kind=3 且名字为 AccountContext 的描述符；
-//   4. 读 ProtocolDescriptor：+8 是名字相对指针，+12 NumRequirementsInSignature，+16 NumRequirements；
-//   5. 读 WitnessTable：word[0]=一致性描述符指针，word[1+i]=第 i 个 requirement 的 witness；
-//   6. 遍历槽位找 `ldrb w0,[x0,#imm]; ret`（0x39400000 模板，Rt/Rn=0，紧跟 0xD65F03C0），
-//      协议里 Bool 属性只有 isPremium / isFrozen（immediateHasOngoingCall 是闭包计算属性，不会命中），
-//      取字段偏移最小的候选（源码中 isPremium 声明在 isFrozen 之前）；
-//   7. 不改 witness 表（避免 PAC 签名兼容问题），直接把这个 getter 入口第一条指令原地改写成
-//      `mov w0,#1`（0x52800020），原有 ret 保持不变 → 函数变成 `mov w0,#1; ret`，
-//      所有调用方（witness 调用 / 直接调用）都拿到 true；关闭开关时写回原指令。
-//      4 字节写入不会覆盖相邻函数，只改内存，重启 Telegram 即复原。
+// 定位 + 接管流程（逐框架扫描，命中即止）：
+//   1. 收集框架可读段（LC_SEGMENT_64，跳过 __PAGEZERO/__LINKEDIT）；
+//   2. 路径 A：若存在 __swift5_proto 段，按其 4 字节相对偏移遍历一致性记录，
+//      用 Protocol/Type 名称匹配 AccountContext : AccountContextImpl；
+//      路径 B：字节扫描（不依赖段名）——
+//        a. 扫 "AccountContextImpl\0" 字符串；
+//        b. 扫 4 字节对齐位置，flags&0x1F==16(Class) 且 +8 相对指针指向该字符串 → 类描述符；
+//        c. 扫 4 字节对齐位置，pos+*(int32*)pos==类描述符地址 → 一致性记录的 TypeRef 字段，
+//           record=pos-4；验证 +0 指向 kind=3 且名为 AccountContext 的协议描述符，
+//           flags bits[5:3]==0（直接类型），+8 指向 witness 表，+16 为要求数；
+//   3. 读 witness 表：word[0]=一致性描述符指针，word[1+i]=第 i 个 requirement 的 witness；
+//   4. 遍历槽位找 `ldrb w0,[x0,#imm]; ret`（0x39400000 模板，Wt=w0/Rn=x0，紧跟 0xD65F03C0），
+//      协议 Bool 属性只有 isPremium / isFrozen（immediateHasOngoingCall 是闭包计算属性，不命中），
+//      取字段偏移最小者（源码中 isPremium 声明在前）；
+//   5. 不改 witness 表（避开 PAC 兼容问题），把 getter 入口第一条指令原地改写为
+//      `mov w0,#1`（0x52800020），原 ret 不变 → 函数变成 `mov w0,#1; ret`，所有调用方都返回 true；
+//      关闭开关时写回原指令；4 字节写入不覆盖相邻函数，只改内存，重启 Telegram 自动复原。
 
 #import "ZYSwiftMeta.h"
 #import "ZYCommon.h"
@@ -35,10 +37,13 @@
 #import <mach/mach.h>
 #import <mach/vm_region.h>
 #import <string.h>
+#import <strings.h>
 #import <stdlib.h>
 #import <unistd.h>
 
 #define ZY_MAX_SEGMENTS 32
+#define ZY_KIND_PROTOCOL 3u
+#define ZY_KIND_CLASS    16u   // ContextDescriptorKind::Type_First
 
 typedef struct {
     char name[17];
@@ -66,8 +71,6 @@ static uint32_t gWitnessFieldOffset = 0;
 static uintptr_t gWitnessGetterAddr = 0;
 static uint32_t gWitnessGetterOrigWord = 0;
 static uint32_t gWitnessRequirementCount = 0;
-static NSUInteger gWitnessConformanceScanned = 0;
-static NSUInteger gWitnessPatternRecords = 0;
 static NSString *gWitnessSummary = nil;
 static NSLock *gWitnessLock = nil;
 
@@ -149,10 +152,9 @@ static BOOL ZYAddrReadable(const uint8_t *p, size_t minLen) {
     return v >= (uintptr_t)regionStart && (uintptr_t)(regionEnd - v) >= (uintptr_t)minLen;
 }
 
-static BOOL ZYCollectSegments(ZYMetaImage *img) {
+// 为任意已加载镜像构造段表
+static BOOL ZYCollectSegmentsForHeader(const struct mach_header_64 *mh, ZYMetaImage *img) {
     memset(img, 0, sizeof(*img));
-    // 不信任 _dyld_get_image_header(0)：实测注入环境下 index 0 是插件 dylib 自己，改用解析出的主程序镜像
-    const struct mach_header_64 *mh = ZYMainImageHeader();
     if (mh == NULL || mh->magic != MH_MAGIC_64) {
         return NO;
     }
@@ -273,10 +275,13 @@ static const char *ZYDescriptorName(const uint8_t *desc, uint32_t requiredKind) 
     return (const char *)namePtr;
 }
 
-// 根据名字找上下文描述符（kind: 3=Protocol, 4=Class）
-static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint32_t kind, const uint8_t **outDescs, int maxOut) {
+// 根据名字找上下文描述符（kind: 3=Protocol, 16=Class）
+static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint32_t kind, const uint8_t **outDescs, int maxOut, int *outStringHits) {
     const uint8_t *strAddrs[8];
     int strCount = ZYFindStrings(img, literal, strAddrs, 8);
+    if (outStringHits != NULL) {
+        *outStringHits = strCount;
+    }
     if (strCount == 0) {
         return 0;
     }
@@ -353,7 +358,7 @@ static BOOL ZYValidateConformanceRecord(const uint8_t *record, const uint8_t *ty
     if (typeRef != typeDesc) {
         return NO;
     }
-    const char *protoName = ZYDescriptorName(protoDesc, 3);
+    const char *protoName = ZYDescriptorName(protoDesc, ZY_KIND_PROTOCOL);
     if (protoName == NULL || !ZYNameEquals((const uint8_t *)protoName, "AccountContext")) {
         return NO;
     }
@@ -378,10 +383,12 @@ static BOOL ZYValidateConformanceRecord(const uint8_t *record, const uint8_t *ty
 }
 
 // 路径 A：按 __swift5_proto 段遍历（如果该段存在）
-static BOOL ZYFindConformanceViaProtoSection(ZYMetaImage *img, ZYConformanceInfo *outInfo) {
+static BOOL ZYFindConformanceViaProtoSection(ZYMetaImage *img, ZYConformanceInfo *outInfo, NSUInteger *outScanned) {
     if (img->swiftProto == NULL || img->swiftProtoSize < 4) {
         return NO;
     }
+    NSUInteger scanned = 0;
+    BOOL hit = NO;
     size_t entryCount = img->swiftProtoSize / 4;
     for (size_t idx = 0; idx < entryCount; idx++) {
         const uint8_t *field = img->swiftProto + idx * 4;
@@ -389,31 +396,39 @@ static BOOL ZYFindConformanceViaProtoSection(ZYMetaImage *img, ZYConformanceInfo
         if (!ZYAddrReadable(record, 16)) {
             continue;
         }
-        gWitnessConformanceScanned++;
+        scanned++;
         uint32_t flags = ZYMetaReadU32(record + 12);
         if (((flags >> 3) & 0x7u) != 0) {
             continue;
         }
         const uint8_t *pDesc = record + ZYMetaReadS32(record + 0);
         const uint8_t *tDesc = record + ZYMetaReadS32(record + 4);
-        const char *pName = ZYDescriptorName(pDesc, 3);
-        const char *tName = ZYDescriptorName(tDesc, 4);
+        const char *pName = ZYDescriptorName(pDesc, ZY_KIND_PROTOCOL);
+        const char *tName = ZYDescriptorName(tDesc, ZY_KIND_CLASS);
         if (pName == NULL || tName == NULL) {
             continue;
         }
         if (strcmp(pName, "AccountContext") == 0 && strcmp(tName, "AccountContextImpl") == 0) {
             if (ZYValidateConformanceRecord(record, tDesc, outInfo)) {
-                return YES;
+                hit = YES;
+                break;
             }
         }
     }
-    return NO;
+    if (outScanned != NULL) {
+        *outScanned = scanned;
+    }
+    return hit;
 }
 
 // 路径 B：纯字节扫描（不依赖 section 名）
-static BOOL ZYFindConformanceViaScan(ZYMetaImage *img, ZYConformanceInfo *outInfo, int *outTypeDescCount, int *outRecordCandidateCount) {
+static BOOL ZYFindConformanceViaScan(ZYMetaImage *img, ZYConformanceInfo *outInfo, int *outStringHits, int *outTypeDescCount, int *outRecordCandidateCount) {
     const uint8_t *typeDescs[8];
-    int typeCount = ZYFindContextDescriptors(img, "AccountContextImpl", 4, typeDescs, 8);
+    int stringHits = 0;
+    int typeCount = ZYFindContextDescriptors(img, "AccountContextImpl", ZY_KIND_CLASS, typeDescs, 8, &stringHits);
+    if (outStringHits != NULL) {
+        *outStringHits = stringHits;
+    }
     if (outTypeDescCount != NULL) {
         *outTypeDescCount = typeCount;
     }
@@ -428,7 +443,6 @@ static BOOL ZYFindConformanceViaScan(ZYMetaImage *img, ZYConformanceInfo *outInf
             const uint8_t *record = fields[f] - 4; // TypeRef 字段在 record+4
             recordCandidates++;
             if (ZYValidateConformanceRecord(record, typeDescs[t], outInfo)) {
-                gWitnessPatternRecords = (NSUInteger)recordCandidates;
                 if (outRecordCandidateCount != NULL) {
                     *outRecordCandidateCount = recordCandidates;
                 }
@@ -436,7 +450,6 @@ static BOOL ZYFindConformanceViaScan(ZYMetaImage *img, ZYConformanceInfo *outInf
             }
         }
     }
-    gWitnessPatternRecords = (NSUInteger)recordCandidates;
     if (outRecordCandidateCount != NULL) {
         *outRecordCandidateCount = recordCandidates;
     }
@@ -478,44 +491,68 @@ BOOL ZYInstallAccountWitnessHook(void) {
         gWitnessLock = [[NSLock alloc] init];
     }
     NSMutableString *summary = [NSMutableString string];
-    ZYMetaImage img;
-    if (!ZYCollectSegments(&img)) {
-        [summary appendString:@"Swift 元数据：主程序段扫描失败（__TEXT 缺失）\n"];
-        gWitnessSummary = [summary copy];
-        ZYLog(@"[witness] 主程序段扫描失败，跳过");
-        return NO;
-    }
-
-    NSMutableArray<NSString *> *segTexts = [NSMutableArray array];
-    for (int s = 0; s < img.segCount; s++) {
-        [segTexts addObject:[NSString stringWithFormat:@"%s=0x%lx(%luKB)", img.segs[s].name,
-                             (unsigned long)img.segs[s].size, (unsigned long)(img.segs[s].size / 1024)]];
-    }
-    [summary appendFormat:@"主程序段：%@\n", [segTexts componentsJoinedByString:@" "]];
-    [summary appendFormat:@"__swift5_types=%@(%luB) __swift5_proto=%@(%luB)\n",
-     img.swiftTypes != NULL ? @"有" : @"无", (unsigned long)img.swiftTypesSize,
-     img.swiftProto != NULL ? @"有" : @"无", (unsigned long)img.swiftProtoSize];
+    NSMutableArray<NSString *> *reportLines = [NSMutableArray array];
 
     ZYConformanceInfo info;
     memset(&info, 0, sizeof(info));
-    BOOL found = ZYFindConformanceViaProtoSection(&img, &info);
-    if (found) {
-        [summary appendString:@"一致性定位：__swift5_proto 段扫描\n"];
-    } else {
-        int typeDescCount = 0;
-        int recordCandidates = 0;
-        found = ZYFindConformanceViaScan(&img, &info, &typeDescCount, &recordCandidates);
-        [summary appendFormat:@"一致性定位（字节扫描）：AccountContextImpl 类型描述符=%d 个，候选记录=%d 条 → %@\n",
-         typeDescCount, recordCandidates, found ? @"命中" : @"未命中"];
+    BOOL found = NO;
+    NSString *foundImageName = nil;
+
+    // 逐个扫描 .app/ 内的非 .dylib 镜像（Telegram 壳 + 各 Telegram*Framework）
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t idx = 0; idx < imageCount && !found; idx++) {
+        const char *imgPath = _dyld_get_image_name(idx);
+        const struct mach_header *hdr = _dyld_get_image_header(idx);
+        if (imgPath == NULL || hdr == NULL || hdr->magic != MH_MAGIC_64) {
+            continue;
+        }
+        if (strstr(imgPath, ".app/") == NULL) {
+            continue;
+        }
+        size_t pathLen = strlen(imgPath);
+        if (pathLen >= 6 && strcasecmp(imgPath + pathLen - 6, ".dylib") == 0) {
+            continue; // 跳过注入的 dylib 插件
+        }
+        ZYMetaImage img;
+        if (!ZYCollectSegmentsForHeader((const struct mach_header_64 *)hdr, &img)) {
+            continue;
+        }
+        NSString *base = [[NSString stringWithUTF8String:imgPath] lastPathComponent];
+
+        NSUInteger protoScanned = 0;
+        BOOL hit = ZYFindConformanceViaProtoSection(&img, &info, &protoScanned);
+        if (hit) {
+            [reportLines addObject:[NSString stringWithFormat:@"%@：__swift5_proto 扫描 %lu 条 → 命中", base, (unsigned long)protoScanned]];
+            found = YES;
+            foundImageName = base;
+            break;
+        }
+        int stringHits = 0, typeDesc = 0, recordCand = 0;
+        hit = ZYFindConformanceViaScan(&img, &info, &stringHits, &typeDesc, &recordCand);
+        [reportLines addObject:[NSString stringWithFormat:@"%@：types=%luB proto=%luB proto扫描=%lu 字符串=%d 类描述符=%d 候选记录=%d → %@",
+                                base, (unsigned long)img.swiftTypesSize, (unsigned long)img.swiftProtoSize,
+                                (unsigned long)protoScanned, stringHits, typeDesc, recordCand, hit ? @"命中" : @"未命中"]];
+        if (hit) {
+            found = YES;
+            foundImageName = base;
+            break;
+        }
+    }
+
+    [summary appendFormat:@"逐框架扫描（%lu 个镜像）：\n", (unsigned long)reportLines.count];
+    for (NSString *line in reportLines) {
+        [summary appendFormat:@"  · %@\n", line];
     }
 
     if (!found) {
-        [summary appendString:@"未找到 AccountContextImpl : AccountContext 一致性记录\n"];
+        [summary appendString:@"未在所有框架中找到 AccountContextImpl : AccountContext 一致性记录\n"];
         gWitnessSummary = [summary copy];
         ZYLog(@"[witness] 未找到 AccountContextImpl:AccountContext 一致性");
         return NO;
     }
     gWitnessRequirementCount = info.numRequirements;
+    [summary appendFormat:@"命中框架：%@；witness=0x%lx；要求数=%u\n",
+     foundImageName, (unsigned long)(uintptr_t)info.witnessTable, info.numRequirements];
 
     size_t tableBytes = (size_t)(1 + info.numRequirements) * sizeof(uint64_t);
     if (!ZYAddrReadable(info.witnessTable, tableBytes)) {
@@ -560,8 +597,7 @@ BOOL ZYInstallAccountWitnessHook(void) {
         }
     }
 
-    [summary appendFormat:@"AccountContextImpl:AccountContext 要求数=%u；witness=0x%lx；Bool getter 候选 %lu 个：%@\n",
-     info.numRequirements, (unsigned long)(uintptr_t)info.witnessTable,
+    [summary appendFormat:@"Bool getter 候选 %lu 个：%@\n",
      (unsigned long)candTexts.count, [candTexts componentsJoinedByString:@", "]];
 
     if (bestSlot < 0) {

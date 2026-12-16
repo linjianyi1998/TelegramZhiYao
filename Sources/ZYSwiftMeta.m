@@ -1,31 +1,15 @@
-// ZYSwiftMeta.m
+// ZYSwiftMeta.m  (v1.0.8：深度探测 + 宽松 getter 识别 + 反射字段解析兜底)
 //
-// 定位并接管 Telegram `AccountContextImpl.isPremium` getter（v1.0.7）。
-//
-// 实测背景：
-//   · Telegram 13.2（iOS 16.4.1 版）是多框架结构：Telegram（96KB 壳）、MtProtoKitFramework、
-//     SwiftSignalKitFramework、PostboxFramework、TelegramCoreFramework、TelegramUIFramework（103MB）。
-//   · 主程序导出表已剥离（符号总数 0），只能靠 Swift 元数据定位。
-//   · Swift ABI：ContextDescriptorKind = Module 0, Extension 1, Anonymous 2, Protocol 3,
-//     OpaqueType 4, Type_First 16, Class 16, Struct 17, Enum 18。
-//   · 相对指针：base + offset；`RelativeIndirectablePointer` 最低 1 位是间接标记：
-//     addr = base + (raw & ~1)；raw & 1 时再从 addr 读出真正指针。
-//   · v1.0.6 已在 TelegramUIFramework 命中 `AccountContextImpl : AccountContext` 一致性记录
-//     （witness=0x114fb8370，要求数=47），但按「绝对指针槽位 + ldrb w0,[x0,#imm]; ret」扫不到候选：
-//     新版 Swift 的 witness 表可能是**相对指针**条目（TargetRelativeWitnessTable），
-//     且 getter 可能是 `ldrb w8,…; mov w0,w8; ret` 之类形态。
-//
-// v1.0.7 做法：
-//   1. 逐框架找名为 AccountContextImpl 的 Class 上下文描述符（kind=16）；
-//   2. 收集**所有**引用该类描述符的一致性记录（__swift5_proto 段遍历 + 字节扫描兜底），
-//      记录协议名、要求数、witness 表地址；
-//   3. 对每张 witness 表同时按「绝对指针槽位」与「相对指针槽位」两种布局扫描 Bool getter 候选
-//      （放宽指令形态：ldrb w0,[x0,#imm]; ret / ldrb w8,[x0,#imm]; mov w0,w8; ret）；
-//   4. 用 Swift 反射元数据（FieldDescriptor）读出该类存储属性**声明顺序**的名字，
-//      取 Bool 字段（mangled type == "Sb"）序列，与按字段偏移排序的候选一一对应，
-//      选出名字为 isPremium 的那个 getter；
-//   5. 不动 witness 表（避开 PAC），把该 getter 入口第一条指令原地改写为 `mov w0,#1`（0x52800020），
-//      原 ret 不变 → 函数变成返回 true；关闭开关时写回原指令；只改内存，重启 Telegram 自动复原。
+// 实测进展：
+//   · TelegramUIFramework 中已命中 `AccountContextImpl : AccountContext` 一致性记录
+//     （witness=0x112270370，要求数=47）。
+//   · 但 witness 表里按「绝对指针 + ldrb w0,[x0,#imm]; ret」找不到候选，
+//     反射 FieldDescriptor 解析也得到 0 个存储属性 → 说明 13.2 的 witness 表布局或 getter 形态、
+//     以及类描述符的 Fields 偏移与我假设的不同。
+//   · v1.0.8 不再盲猜：同时探测 4 种槽位布局（abs(1+i) / abs(i) / rel(1+i) / rel(i)），
+//     放宽 getter 形态（允许经中间寄存器取字段、结果经 mov w0 回传），
+//     反射字段描述符在多个偏移上尝试解析，并把 witness 表头、协议描述符、类描述符、
+//     字段描述符的原始字节 dump 到自检里，便于下一轮精确修正。
 
 #import "ZYSwiftMeta.h"
 #import "ZYCommon.h"
@@ -44,7 +28,7 @@
 #define ZY_KIND_PROTOCOL 3u
 #define ZY_KIND_CLASS    16u
 #define ZY_MAX_CONFORMANCES 16
-#define ZY_MAX_CANDIDATES 64
+#define ZY_MAX_CANDIDATES 96
 
 typedef struct {
     char name[17];
@@ -79,8 +63,10 @@ typedef struct {
     uintptr_t fn;
     uint32_t imm;
     uint32_t slot;
+    BOOL strict;
     BOOL relative;
-    char protocolName[96];
+    char layout[16];
+    char protocolName[64];
 } ZYGetterCandidate;
 
 static BOOL gWitnessLocated = NO;
@@ -89,7 +75,6 @@ static int gWitnessSlot = -1;
 static uint32_t gWitnessFieldOffset = 0;
 static uintptr_t gWitnessGetterAddr = 0;
 static uint32_t gWitnessGetterOrigWord = 0;
-static uint32_t gWitnessRequirementCount = 0;
 static NSString *gWitnessSummary = nil;
 static NSLock *gWitnessLock = nil;
 
@@ -171,12 +156,10 @@ static BOOL ZYAddrReadable(const uint8_t *p, size_t minLen) {
     return v >= (uintptr_t)regionStart && (uintptr_t)(regionEnd - v) >= (uintptr_t)minLen;
 }
 
-// 直接相对指针：base + offset
 static const uint8_t *ZYResolveDirect(const uint8_t *field) {
     return field + ZYMetaReadS32(field);
 }
 
-// 可间接相对指针：base + (raw & ~1)；raw & 1 时从该地址再读出一个指针
 static const uint8_t *ZYResolveIndirectable(const uint8_t *field) {
     int32_t raw = ZYMetaReadS32(field);
     const uint8_t *addr = field + (raw & ~(int32_t)1);
@@ -205,7 +188,17 @@ static NSString *ZYReadCStringBounded(const uint8_t *p, size_t maxLen) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
 }
 
-// 为任意已加载镜像构造段表
+static NSString *ZYHexDump(const uint8_t *p, size_t len) {
+    if (p == NULL || !ZYAddrReadable(p, len)) {
+        return @"(不可读)";
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (size_t i = 0; i < len; i += 4) {
+        [parts addObject:[NSString stringWithFormat:@"%08x", ZYMetaReadU32(p + i)]];
+    }
+    return [parts componentsJoinedByString:@" "];
+}
+
 static BOOL ZYCollectSegmentsForHeader(const struct mach_header_64 *mh, ZYMetaImage *img) {
     memset(img, 0, sizeof(*img));
     if (mh == NULL || mh->magic != MH_MAGIC_64) {
@@ -271,7 +264,6 @@ static BOOL ZYCollectSegmentsForHeader(const struct mach_header_64 *mh, ZYMetaIm
 
 typedef void (^ZYScanBlock)(const uint8_t *pos);
 
-// 在 img 的所有可读段内做 4 字节对齐扫描
 static void ZYScanAligned(ZYMetaImage *img, ZYScanBlock block) {
     for (int s = 0; s < img->segCount; s++) {
         const ZYMetaSegment *seg = &img->segs[s];
@@ -283,7 +275,6 @@ static void ZYScanAligned(ZYMetaImage *img, ZYScanBlock block) {
     }
 }
 
-// 在 img 的段内搜索带结尾 \0 的 C 字符串（允许任意字节对齐）
 static int ZYFindStrings(ZYMetaImage *img, const char *needle, const uint8_t **outAddrs, int maxOut) {
     size_t needleLen = strlen(needle) + 1;
     int found = 0;
@@ -303,6 +294,30 @@ static int ZYFindStrings(ZYMetaImage *img, const char *needle, const uint8_t **o
     return found;
 }
 
+static int ZYCountStrings(ZYMetaImage *img, const char *needle) {
+    const uint8_t *tmp[1];
+    int total = 0;
+    for (int s = 0; s < img->segCount; s++) {
+        const ZYMetaSegment *seg = &img->segs[s];
+        const uint8_t *p = seg->addr;
+        const uint8_t *end = seg->addr + seg->size;
+        size_t needleLen = strlen(needle) + 1;
+        while ((size_t)(end - p) >= needleLen) {
+            const uint8_t *hit = ZYMemFind(p, (size_t)(end - p), (const uint8_t *)needle, needleLen);
+            if (hit == NULL) {
+                break;
+            }
+            total++;
+            p = hit + 1;
+            if (total > 999) {
+                return total;
+            }
+        }
+    }
+    (void)tmp;
+    return total;
+}
+
 static BOOL ZYNameEquals(const uint8_t *namePtr, const char *literal) {
     if (namePtr == NULL || literal == NULL) {
         return NO;
@@ -311,7 +326,6 @@ static BOOL ZYNameEquals(const uint8_t *namePtr, const char *literal) {
     return memcmp(namePtr, literal, n) == 0 && namePtr[n] == '\0';
 }
 
-// 读上下文描述符名字（+8 相对指针），要求 flags kind 匹配
 static const char *ZYDescriptorName(const uint8_t *desc, uint32_t requiredKind) {
     if (!ZYAddrReadable(desc, 12)) {
         return NULL;
@@ -328,7 +342,6 @@ static const char *ZYDescriptorName(const uint8_t *desc, uint32_t requiredKind) 
     return (const char *)namePtr;
 }
 
-// 根据名字找上下文描述符（kind: 3=Protocol, 16=Class）
 static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint32_t kind, const uint8_t **outDescs, int maxOut, int *outStringHits) {
     const uint8_t *strAddrs[8];
     int strCount = ZYFindStrings(img, literal, strAddrs, 8);
@@ -372,7 +385,6 @@ static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint3
     return found;
 }
 
-// 在全部段内找「相对指针（直接 / 低位间接 / 间接解引用）指向 target」的 4 字节对齐位置
 static int ZYFindRelativePointersTo(ZYMetaImage *img, const uint8_t *target, const uint8_t **outFields, int maxOut) {
     __block int found = 0;
     ZYScanAligned(img, ^(const uint8_t *pos) {
@@ -399,7 +411,6 @@ static int ZYFindRelativePointersTo(ZYMetaImage *img, const uint8_t *target, con
     return found;
 }
 
-// 宽松解析一致性记录（不校验协议/类型名），用于收集 AccountContextImpl 的全部一致性
 static BOOL ZYParseConformanceRecord(const uint8_t *record, ZYConformanceInfo *out) {
     if (record == NULL || !ZYAddrReadable(record, 16)) {
         return NO;
@@ -438,19 +449,20 @@ static BOOL ZYParseConformanceRecord(const uint8_t *record, ZYConformanceInfo *o
     return YES;
 }
 
-// 判断函数是否为 Bool 存储属性 getter：前几条指令里出现 `ldrb Wt,[x0,#imm]` 且随后 ret，
-// 结果寄存器要么是 w0，要么通过 `mov w0, wt`（orr w0, wzr, wt）回传。
-static BOOL ZYLooksLikeBoolGetter(const uint8_t *fn, uint32_t *outImm) {
-    if (fn == NULL || !ZYAddrReadable(fn, 16)) {
+// getter 识别（宽松）：前 8 条指令内出现 ret、无 bl/blr/b、1~2 条内存读取（ldrb/ldr），
+// 且结果寄存器落到 w0（直接 Rt=0 或经 `mov w0, wt`）。strict 表示最典型的
+// `ldrb w0,[x0,#imm]; ret` 形态；imm 取基址为 x0 的那次读取偏移。
+static BOOL ZYLooksLikeGetter(const uint8_t *fn, uint32_t *outImm, BOOL *outStrict) {
+    if (fn == NULL || !ZYAddrReadable(fn, 32)) {
         return NO;
     }
-    uint32_t insns[4];
-    for (int i = 0; i < 4; i++) {
+    uint32_t insns[8];
+    for (int i = 0; i < 8; i++) {
         insns[i] = ZYMetaReadU32(fn + 4 * (size_t)i);
     }
     int retIdx = -1;
-    for (int i = 0; i < 4; i++) {
-        if (insns[i] == 0xD65F03C0u) { // ret
+    for (int i = 0; i < 8; i++) {
+        if (insns[i] == 0xD65F03C0u) {
             retIdx = i;
             break;
         }
@@ -458,48 +470,82 @@ static BOOL ZYLooksLikeBoolGetter(const uint8_t *fn, uint32_t *outImm) {
     if (retIdx <= 0) {
         return NO;
     }
+    int loadCount = 0;
+    int firstLoadIdx = -1;
+    uint32_t firstRt = 0;
+    uint32_t selfImm = 0xFFFFFFFFu;
+    uint32_t anyImm = 0xFFFFFFFFu;
+    uint32_t lastRt = 0;
     for (int i = 0; i < retIdx; i++) {
         uint32_t insn = insns[i];
-        // 出现分支/调用说明不是简单 getter
         if ((insn & 0xFC000000u) == 0x94000000u || (insn & 0xFC000000u) == 0x14000000u) {
-            return NO;
+            return NO; // bl / b
         }
-        if ((insn & 0xFFFFFC1Fu) == 0xD63F0000u) { // blr
-            return NO;
+        if ((insn & 0xFFFFFC1Fu) == 0xD63F0000u) {
+            return NO; // blr
         }
-        // ldrb Wt, [Xn, #uimm]（0x39400000），要求 Rn == x0
-        if ((insn & 0xFFC00000u) == 0x39400000u && ((insn >> 5) & 0x1Fu) == 0) {
-            uint32_t rt = insn & 0x1Fu;
-            uint32_t imm = (insn >> 10) & 0xFFFu;
-            if (rt == 0) {
-                if (outImm != NULL) {
-                    *outImm = imm;
-                }
-                return YES;
-            }
-            for (int j = i + 1; j < retIdx; j++) {
-                uint32_t m = insns[j];
-                // orr w0, wzr, wt  ==  mov w0, wt
-                if ((m & 0xFFFFFC1Fu) == 0x2A0003E0u && ((m >> 16) & 0x1Fu) == rt) {
-                    if (outImm != NULL) {
-                        *outImm = imm;
-                    }
-                    return YES;
-                }
-            }
-            return NO;
+        BOOL isLoad = NO;
+        uint32_t rt = insn & 0x1Fu;
+        uint32_t imm = (insn >> 10) & 0xFFFu;
+        uint32_t rn = (insn >> 5) & 0x1Fu;
+        if ((insn & 0xFFC00000u) == 0x39400000u) { // ldrb Wt,[Xn,#uimm]
+            isLoad = YES;
+        } else if ((insn & 0xFFC00000u) == 0xB9400000u) { // ldr Wt,[Xn,#uimm]
+            isLoad = YES;
+        } else if ((insn & 0xFFC00000u) == 0xF9400000u) { // ldr Xt,[Xn,#uimm]
+            isLoad = YES;
+        }
+        if (!isLoad) {
+            continue;
+        }
+        loadCount++;
+        if (firstLoadIdx < 0) {
+            firstLoadIdx = i;
+            firstRt = rt;
+            anyImm = imm;
+        }
+        lastRt = rt;
+        if (rn == 0 && selfImm == 0xFFFFFFFFu) {
+            selfImm = imm;
         }
     }
-    return NO;
+    if (loadCount == 0 || loadCount > 2 || firstLoadIdx < 0) {
+        return NO;
+    }
+    BOOL toW0 = (lastRt == 0);
+    if (!toW0) {
+        for (int j = firstLoadIdx + 1; j < retIdx; j++) {
+            uint32_t m = insns[j];
+            if ((m & 0xFFFFFC1Fu) == 0x2A0003E0u && ((m >> 16) & 0x1Fu) == lastRt) {
+                toW0 = YES;
+                break;
+            }
+        }
+    }
+    if (!toW0 && firstRt == 0) {
+        toW0 = YES;
+    }
+    if (!toW0) {
+        return NO;
+    }
+    BOOL strict = (retIdx == 1) && ((insns[0] & 0xFFC00000u) == 0x39400000u) && (insns[0] & 0x1Fu) == 0
+        && (((insns[0] >> 5) & 0x1Fu) == 0);
+    if (outImm != NULL) {
+        *outImm = (selfImm != 0xFFFFFFFFu) ? selfImm : anyImm;
+    }
+    if (outStrict != NULL) {
+        *outStrict = strict;
+    }
+    return YES;
 }
 
-static void ZYAddCandidate(ZYGetterCandidate *cands, int *count, int maxCand, uintptr_t fn, uint32_t imm, uint32_t slot, BOOL relative, const char *protoName) {
+static void ZYAddCandidate(ZYGetterCandidate *cands, int *count, int maxCand, uintptr_t fn, uint32_t imm, uint32_t slot, BOOL strict, BOOL relative, const char *layout, const char *protoName) {
     if (*count >= maxCand) {
         return;
     }
     for (int i = 0; i < *count; i++) {
-        if (cands[i].fn == fn) {
-            return; // 去重
+        if (cands[i].fn == fn && cands[i].slot == slot) {
+            return;
         }
     }
     ZYGetterCandidate *item = &cands[*count];
@@ -507,79 +553,105 @@ static void ZYAddCandidate(ZYGetterCandidate *cands, int *count, int maxCand, ui
     item->fn = fn;
     item->imm = imm;
     item->slot = slot;
+    item->strict = strict;
     item->relative = relative;
+    if (layout != NULL) {
+        strlcpy(item->layout, layout, sizeof(item->layout));
+    }
     if (protoName != NULL) {
         strlcpy(item->protocolName, protoName, sizeof(item->protocolName));
     }
     (*count)++;
 }
 
-// 同时按「绝对指针槽位」与「相对指针槽位」两种布局扫描 Bool getter 候选
-static void ZYScanWitnessTable(const uint8_t *wt, uint32_t reqs, const char *protoName, ZYGetterCandidate *cands, int *count, int maxCand) {
+// 探测一种槽位布局：stride=8/4，baseIndex=1/0，relative=绝对/相对；统计可读代码数并收集 getter 候选
+static void ZYProbeWitnessLayout(const uint8_t *wt, uint32_t reqs, int stride, int baseIndex, BOOL relative,
+                                 const char *layoutName, const char *protoName,
+                                 ZYGetterCandidate *cands, int *candCount, int maxCand, int *outReadable) {
     if (wt == NULL) {
+        if (outReadable != NULL) {
+            *outReadable = 0;
+        }
         return;
     }
+    int readable = 0;
     for (uint32_t i = 0; i < reqs; i++) {
-        // 布局 1：绝对指针，word[0]=一致性描述符，word[1+i]=witness
-        const uint8_t *absEntry = wt + 8 * ((size_t)1 + (size_t)i);
-        if (ZYAddrReadable(absEntry, sizeof(uint64_t))) {
-            uintptr_t raw = (uintptr_t)ZYMetaReadU64(absEntry);
-            uintptr_t fn = ZYStripPointer((void *)raw);
-            uint32_t imm = 0;
-            if (ZYLooksLikeBoolGetter((const uint8_t *)fn, &imm)) {
-                ZYAddCandidate(cands, count, maxCand, fn, imm, i, NO, protoName);
+        const uint8_t *entry = wt + (size_t)stride * ((size_t)baseIndex + (size_t)i);
+        uintptr_t fn = 0;
+        if (relative) {
+            if (!ZYAddrReadable(entry, sizeof(int32_t))) {
+                continue;
             }
-        }
-        // 布局 2：相对指针（TargetRelativeWitnessTable），entry+offset 即函数地址
-        const uint8_t *relEntry = wt + 4 * ((size_t)1 + (size_t)i);
-        if (ZYAddrReadable(relEntry, sizeof(int32_t))) {
-            int32_t rel = ZYMetaReadS32(relEntry);
-            const uint8_t *fn = relEntry + rel;
-            uint32_t imm = 0;
-            if (ZYLooksLikeBoolGetter(fn, &imm)) {
-                ZYAddCandidate(cands, count, maxCand, (uintptr_t)fn, imm, i, YES, protoName);
+            int32_t rel = ZYMetaReadS32(entry);
+            fn = (uintptr_t)(entry + rel);
+        } else {
+            if (!ZYAddrReadable(entry, sizeof(uint64_t))) {
+                continue;
             }
+            uintptr_t raw = (uintptr_t)ZYMetaReadU64(entry);
+            fn = ZYStripPointer((void *)raw);
         }
-    }
-}
-
-// 解析类描述符的反射字段描述符，拿到存储属性声明顺序的名字与 mangled 类型名
-static void ZYParseFieldDescriptor(const uint8_t *classDesc, NSMutableArray<NSString *> *outNames, NSMutableArray<NSString *> *outTypes) {
-    if (classDesc == NULL || !ZYAddrReadable(classDesc, 20)) {
-        return;
-    }
-    // TypeContextDescriptor：Flags@0, Parent@4, Name@8, AccessFunction@12, Fields@16
-    const uint8_t *fields = ZYResolveDirect(classDesc + 16);
-    if (fields == NULL || !ZYAddrReadable(fields, 16)) {
-        return;
-    }
-    // FieldDescriptor：MangledTypeName@0, Superclass@4, Kind u16@8, FieldRecordSize u16@10, NumFields u32@12
-    uint16_t recordSize = (uint16_t)(ZYMetaReadU32(fields + 8) & 0xFFFFu);
-    uint16_t kindBits = (uint16_t)((ZYMetaReadU32(fields + 8) >> 16) & 0xFFFFu);
-    uint32_t numFields = ZYMetaReadU32(fields + 12);
-    (void)kindBits;
-    if (recordSize < 12 || numFields == 0 || numFields > 1024) {
-        return;
-    }
-    for (uint32_t i = 0; i < numFields; i++) {
-        const uint8_t *record = fields + 16 + (size_t)i * recordSize;
-        if (!ZYAddrReadable(record, 12)) {
-            break;
-        }
-        // FieldRecord：Flags u32@0, MangledTypeName 相对@4, FieldName 相对@8
-        const uint8_t *typeNamePtr = ZYResolveDirect(record + 4);
-        const uint8_t *fieldNamePtr = ZYResolveDirect(record + 8);
-        NSString *typeName = ZYReadCStringBounded(typeNamePtr, 128);
-        NSString *fieldName = ZYReadCStringBounded(fieldNamePtr, 128);
-        if (typeName == nil || fieldName == nil) {
+        if (!ZYAddrReadable((const uint8_t *)fn, 4)) {
             continue;
         }
-        [outNames addObject:fieldName];
-        [outTypes addObject:typeName];
+        readable++;
+        uint32_t imm = 0;
+        BOOL strict = NO;
+        if (ZYLooksLikeGetter((const uint8_t *)fn, &imm, &strict)) {
+            ZYAddCandidate(cands, candCount, maxCand, fn, imm, i, strict, relative, layoutName, protoName);
+        }
+    }
+    if (outReadable != NULL) {
+        *outReadable = readable;
     }
 }
 
-// 根据开关把 getter 入口指令在 `mov w0,#1` 与原指令间切换
+// 在多个偏移上尝试解析反射 FieldDescriptor，成功返回偏移（-1 表示失败）
+static int ZYParseFieldDescriptorAny(const uint8_t *classDesc, NSMutableArray<NSString *> *outNames, NSMutableArray<NSString *> *outTypes, NSString **outFieldHex) {
+    static const int offsets[] = {16, 12, 20, 24};
+    for (int k = 0; k < 4; k++) {
+        int off = offsets[k];
+        const uint8_t *fields = ZYResolveDirect(classDesc + off);
+        if (fields == NULL || !ZYAddrReadable(fields, 16)) {
+            continue;
+        }
+        if (k == 0 && outFieldHex != NULL) {
+            *outFieldHex = ZYHexDump(fields, 64);
+        }
+        uint32_t kindAndSize = ZYMetaReadU32(fields + 8);
+        uint16_t recordSize = (uint16_t)(kindAndSize & 0xFFFFu);
+        uint32_t numFields = ZYMetaReadU32(fields + 12);
+        if (recordSize < 12 || recordSize > 64 || numFields == 0 || numFields > 1024) {
+            continue;
+        }
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        NSMutableArray<NSString *> *types = [NSMutableArray array];
+        for (uint32_t i = 0; i < numFields; i++) {
+            const uint8_t *record = fields + 16 + (size_t)i * recordSize;
+            if (!ZYAddrReadable(record, 12)) {
+                break;
+            }
+            NSString *typeName = ZYReadCStringBounded(ZYResolveDirect(record + 4), 128);
+            NSString *fieldName = ZYReadCStringBounded(ZYResolveDirect(record + 8), 128);
+            if (typeName == nil || fieldName == nil) {
+                continue;
+            }
+            [names addObject:fieldName];
+            [types addObject:typeName];
+        }
+        if (names.count > 0) {
+            [outNames addObjectsFromArray:names];
+            [outTypes addObjectsFromArray:types];
+            return off;
+        }
+    }
+    if (outFieldHex != NULL && *outFieldHex == nil) {
+        const uint8_t *fields = ZYResolveDirect(classDesc + 16);
+        *outFieldHex = ZYHexDump(fields, 64);
+    }
+    return -1;
+}
+
 static void ZYApplyGetterPatchLocked(BOOL active) {
     if (!gWitnessLocated || gWitnessGetterAddr == 0) {
         return;
@@ -621,8 +693,8 @@ BOOL ZYInstallAccountWitnessHook(void) {
     const uint8_t *classDesc = NULL;
     int totalStringHits = 0;
     int totalTypeDescs = 0;
+    int totalIsPremiumStrings = 0;
 
-    // 逐框架收集：类描述符 + 引用它的一致性记录
     uint32_t imageCount = _dyld_image_count();
     for (uint32_t idx = 0; idx < imageCount; idx++) {
         const char *imgPath = _dyld_get_image_name(idx);
@@ -646,14 +718,15 @@ BOOL ZYInstallAccountWitnessHook(void) {
         const uint8_t *descs[8];
         int stringHits = 0;
         int descCount = ZYFindContextDescriptors(&img, "AccountContextImpl", ZY_KIND_CLASS, descs, 8, &stringHits);
+        int isPremiumStrings = ZYCountStrings(&img, "isPremium");
         totalStringHits += stringHits;
         totalTypeDescs += descCount;
+        totalIsPremiumStrings += isPremiumStrings;
         if (descCount > 0 && classDesc == NULL) {
             classDesc = descs[0];
         }
 
         int foundHere = 0;
-        // 路径 A：__swift5_proto 段
         if (img.swiftProto != NULL && img.swiftProtoSize >= 4) {
             size_t entryCount = img.swiftProtoSize / 4;
             for (size_t e = 0; e < entryCount && conformanceCount < ZY_MAX_CONFORMANCES; e++) {
@@ -679,7 +752,6 @@ BOOL ZYInstallAccountWitnessHook(void) {
                 }
             }
         }
-        // 路径 B：字节扫描（相对指针指向类描述符的位置，record = pos-4）
         if (foundHere == 0) {
             for (int d = 0; d < descCount && conformanceCount < ZY_MAX_CONFORMANCES; d++) {
                 const uint8_t *fields[32];
@@ -694,13 +766,13 @@ BOOL ZYInstallAccountWitnessHook(void) {
             }
         }
 
-        [reportLines addObject:[NSString stringWithFormat:@"%@：types=%luB proto=%luB 字符串=%d 类描述符=%d 一致性记录=%d",
+        [reportLines addObject:[NSString stringWithFormat:@"%@：types=%luB proto=%luB 字符串=%d 类描述符=%d 一致性记录=%d isPremium字符串=%d",
                                 base, (unsigned long)img.swiftTypesSize, (unsigned long)img.swiftProtoSize,
-                                stringHits, descCount, foundHere]];
+                                stringHits, descCount, foundHere, isPremiumStrings]];
     }
 
-    [summary appendFormat:@"逐框架扫描（%lu 个镜像，字符串命中合计=%d，类描述符合计=%d）：\n",
-     (unsigned long)reportLines.count, totalStringHits, totalTypeDescs];
+    [summary appendFormat:@"逐框架扫描（%lu 个镜像，AccountContextImpl 字符串合计=%d，类描述符合计=%d，isPremium 字符串合计=%d）：\n",
+     (unsigned long)reportLines.count, totalStringHits, totalTypeDescs, totalIsPremiumStrings];
     for (NSString *line in reportLines) {
         [summary appendFormat:@"  · %@\n", line];
     }
@@ -714,17 +786,17 @@ BOOL ZYInstallAccountWitnessHook(void) {
 
     NSMutableString *confText = [NSMutableString string];
     for (int i = 0; i < conformanceCount; i++) {
-        [confText appendFormat:@"%@%s(reqs=%u wt=0x%lx)%@", i == 0 ? @"" : @"、",
+        [confText appendFormat:@"%@%s(reqs=%u wt=0x%lx)", i == 0 ? @"" : @"、",
          conformances[i].protocolName, conformances[i].numRequirements,
-         (unsigned long)(uintptr_t)conformances[i].witnessTable,
-         (i + 1 == conformanceCount) ? @"" : @""];
+         (unsigned long)(uintptr_t)conformances[i].witnessTable];
     }
     [summary appendFormat:@"AccountContextImpl 一致性记录 %d 条：%@\n", conformanceCount, confText];
 
-    // 反射：存储属性声明顺序
+    // 反射字段
     NSMutableArray<NSString *> *fieldNames = [NSMutableArray array];
     NSMutableArray<NSString *> *fieldTypes = [NSMutableArray array];
-    ZYParseFieldDescriptor(classDesc, fieldNames, fieldTypes);
+    NSString *fieldHex = nil;
+    int fieldOffset = ZYParseFieldDescriptorAny(classDesc, fieldNames, fieldTypes, &fieldHex);
     NSMutableArray<NSString *> *boolFields = [NSMutableArray array];
     for (NSUInteger i = 0; i < fieldNames.count && i < fieldTypes.count; i++) {
         if ([fieldTypes[i] isEqualToString:@"Sb"]) {
@@ -736,28 +808,60 @@ BOOL ZYInstallAccountWitnessHook(void) {
     for (NSUInteger i = 0; i < nameLimit; i++) {
         [shownNames addObject:fieldNames[i]];
     }
-    [summary appendFormat:@"字段反射：存储属性 %lu 个（前 %lu 个：%@）\n",
+    [summary appendFormat:@"类描述符 hex(32B)：%@\n", ZYHexDump(classDesc, 32)];
+    [summary appendFormat:@"字段描述符(+16) hex(64B)：%@\n", fieldHex ?: @"(无)"];
+    [summary appendFormat:@"字段反射：偏移=%@，存储属性 %lu 个（前 %lu 个：%@）\n",
+     fieldOffset >= 0 ? [NSString stringWithFormat:@"+%d", fieldOffset] : @"解析失败",
      (unsigned long)fieldNames.count, (unsigned long)nameLimit, [shownNames componentsJoinedByString:@", "]];
     [summary appendFormat:@"Bool 字段（声明顺序）：%@\n", [boolFields componentsJoinedByString:@", "]];
 
-    // 扫描各 witness 表的 Bool getter 候选（优先 AccountContext 协议）
+    // 4 种槽位布局探测
     ZYGetterCandidate cands[ZY_MAX_CANDIDATES];
     int candCount = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < conformanceCount; i++) {
-            BOOL isAccountContext = (strcmp(conformances[i].protocolName, "AccountContext") == 0);
-            if ((pass == 0) != isAccountContext) {
-                continue;
-            }
-            ZYScanWitnessTable(conformances[i].witnessTable, conformances[i].numRequirements,
-                               conformances[i].protocolName, cands, &candCount, ZY_MAX_CANDIDATES);
-        }
-        if (candCount > 0) {
-            break; // 优先用 AccountContext 协议的结果
+    int readableAbs1 = 0, readableAbs0 = 0, readableRel1 = 0, readableRel0 = 0;
+    const ZYConformanceInfo *primary = &conformances[0];
+    for (int i = 0; i < conformanceCount; i++) {
+        if (strcmp(conformances[i].protocolName, "AccountContext") == 0) {
+            primary = &conformances[i];
+            break;
         }
     }
+    ZYProbeWitnessLayout(primary->witnessTable, primary->numRequirements, 8, 1, NO, "abs(1+i)", primary->protocolName, cands, &candCount, ZY_MAX_CANDIDATES, &readableAbs1);
+    ZYProbeWitnessLayout(primary->witnessTable, primary->numRequirements, 8, 0, NO, "abs(i)", primary->protocolName, cands, &candCount, ZY_MAX_CANDIDATES, &readableAbs0);
+    ZYProbeWitnessLayout(primary->witnessTable, primary->numRequirements, 4, 1, YES, "rel(1+i)", primary->protocolName, cands, &candCount, ZY_MAX_CANDIDATES, &readableRel1);
+    ZYProbeWitnessLayout(primary->witnessTable, primary->numRequirements, 4, 0, YES, "rel(i)", primary->protocolName, cands, &candCount, ZY_MAX_CANDIDATES, &readableRel0);
 
-    // 按字段偏移升序排序
+    [summary appendFormat:@"布局探测（可读代码数/%u）：abs(1+i)=%d abs(i)=%d rel(1+i)=%d rel(i)=%d\n",
+     primary->numRequirements, readableAbs1, readableAbs0, readableRel1, readableRel0];
+    [summary appendFormat:@"witness 表头 hex(u32×16)：%@\n", ZYHexDump(primary->witnessTable, 64)];
+    [summary appendFormat:@"协议描述符 hex(32B)：%@\n", ZYHexDump(primary->protocolDesc, 32)];
+
+    // 优先严格形态，其次宽松；按字段偏移升序
+    for (int i = 0; i < candCount; i++) {
+        if (cands[i].strict) {
+            for (int j = 0; j < candCount; j++) {
+                if (!cands[j].strict && cands[i].fn == cands[j].fn && cands[i].slot == cands[j].slot) {
+                    cands[j].strict = YES;
+                }
+            }
+        }
+    }
+    // 若存在严格候选，则丢弃宽松候选
+    int strictCount = 0;
+    for (int i = 0; i < candCount; i++) {
+        if (cands[i].strict) {
+            strictCount++;
+        }
+    }
+    if (strictCount > 0) {
+        int kept = 0;
+        for (int i = 0; i < candCount; i++) {
+            if (cands[i].strict) {
+                cands[kept++] = cands[i];
+            }
+        }
+        candCount = kept;
+    }
     for (int i = 1; i < candCount; i++) {
         ZYGetterCandidate key = cands[i];
         int j = i - 1;
@@ -771,21 +875,37 @@ BOOL ZYInstallAccountWitnessHook(void) {
     NSMutableArray<NSString *> *candTexts = [NSMutableArray array];
     for (int i = 0; i < candCount; i++) {
         NSString *mapped = (i < (int)boolFields.count) ? boolFields[(NSUInteger)i] : @"?";
-        [candTexts addObject:[NSString stringWithFormat:@"imm=0x%x fn=0x%lx slot=%u proto=%s %@→字段=%@",
+        [candTexts addObject:[NSString stringWithFormat:@"imm=0x%x fn=0x%lx slot=%u layout=%s %@→字段=%@",
                               cands[i].imm, (unsigned long)cands[i].fn, cands[i].slot,
-                              cands[i].protocolName, cands[i].relative ? @"(相对) " : @"", mapped]];
+                              cands[i].layout, cands[i].strict ? @"[严格] " : @"[宽松] ", mapped]];
     }
     [summary appendFormat:@"Bool getter 候选 %d 个（按字段偏移升序）：%@\n",
      candCount, [candTexts componentsJoinedByString:@"; "]];
 
     if (candCount == 0) {
-        [summary appendString:@"未在 witness 表中找到 Bool 存储属性 getter 候选\n"];
+        // 逐槽位采样，暴露真实布局与函数形态
+        NSMutableArray<NSString *> *slotSamples = [NSMutableArray array];
+        uint32_t sampleCount = MIN(primary->numRequirements, (uint32_t)6);
+        for (uint32_t i = 0; i < sampleCount; i++) {
+            const uint8_t *entry8 = primary->witnessTable + 8 * ((size_t)1 + (size_t)i);
+            const uint8_t *entry4 = primary->witnessTable + 4 * ((size_t)1 + (size_t)i);
+            NSString *absRaw = ZYAddrReadable(entry8, 8) ? [NSString stringWithFormat:@"0x%016llx", (unsigned long long)ZYMetaReadU64(entry8)] : @"?";
+            NSString *relRaw = ZYAddrReadable(entry4, 4) ? [NSString stringWithFormat:@"0x%08x", ZYMetaReadU32(entry4)] : @"?";
+            uintptr_t absFn = ZYStripPointer((void *)(uintptr_t)ZYMetaReadU64(entry8));
+            NSString *absInsns = ZYAddrReadable((const uint8_t *)absFn, 16) ? ZYHexDump((const uint8_t *)absFn, 16) : @"(不可读)";
+            int32_t relVal = ZYMetaReadS32(entry4);
+            const uint8_t *relFn = entry4 + relVal;
+            NSString *relInsns = ZYAddrReadable(relFn, 16) ? ZYHexDump(relFn, 16) : @"(不可读)";
+            [slotSamples addObject:[NSString stringWithFormat:@"slot%u: abs=%@ insns=%@ | rel=%@ insns=%@",
+                                    i, absRaw, absInsns, relRaw, relInsns]];
+        }
+        [summary appendFormat:@"槽位采样：%@\n", [slotSamples componentsJoinedByString:@"; "]];
+        [summary appendString:@"未在 witness 表中找到 getter 候选（见上方布局探测与槽位采样）\n"];
         gWitnessSummary = [summary copy];
-        ZYLog(@"[witness] 未找到 Bool getter 候选（一致性记录 %d 条）", conformanceCount);
+        ZYLog(@"[witness] 未找到 getter 候选（一致性记录 %d 条）", conformanceCount);
         return NO;
     }
 
-    // 选定 isPremium：反射 Bool 字段顺序里 isPremium 的下标 → 候选下标；数量不匹配时取偏移最小者
     int chosenIdx = 0;
     NSString *mapNote = @"启发式（偏移最小）";
     NSUInteger isPremiumIdx = [boolFields indexOfObject:@"isPremium"];
@@ -802,17 +922,10 @@ BOOL ZYInstallAccountWitnessHook(void) {
     gWitnessFieldOffset = chosen.imm;
     gWitnessGetterAddr = chosen.fn;
     gWitnessGetterOrigWord = ZYMetaReadU32((const uint8_t *)chosen.fn);
-    gWitnessRequirementCount = 0;
-    for (int i = 0; i < conformanceCount; i++) {
-        if (strcmp(conformances[i].protocolName, chosen.protocolName) == 0) {
-            gWitnessRequirementCount = conformances[i].numRequirements;
-            break;
-        }
-    }
     gWitnessLocated = YES;
 
-    [summary appendFormat:@"选定 isPremium getter=0x%lx（%@，witness slot=%u，字段偏移=0x%x，原指令=0x%08x）\n",
-     (unsigned long)chosen.fn, mapNote, chosen.slot, chosen.imm, gWitnessGetterOrigWord];
+    [summary appendFormat:@"选定 isPremium getter=0x%lx（%@，layout=%s，slot=%u，字段偏移=0x%x，原指令=0x%08x）\n",
+     (unsigned long)chosen.fn, mapNote, chosen.layout, chosen.slot, chosen.imm, gWitnessGetterOrigWord];
 
     [[NSNotificationCenter defaultCenter] addObserverForName:ZY_CFG_NOTIFICATION
                                                       object:nil

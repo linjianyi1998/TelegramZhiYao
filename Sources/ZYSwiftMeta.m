@@ -279,6 +279,7 @@ static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint3
     if (strCount == 0) {
         return 0;
     }
+    const uint8_t * const *strPtr = strAddrs; // 块内不能直接引用 C 数组，改用指针
     __block int found = 0;
     NSMutableArray<NSNumber *> *seen = [NSMutableArray array];
     ZYScanAligned(img, ^(const uint8_t *pos) {
@@ -292,7 +293,7 @@ static int ZYFindContextDescriptors(ZYMetaImage *img, const char *literal, uint3
         const uint8_t *nameField = pos + 8;
         const uint8_t *namePtr = nameField + ZYMetaReadS32(nameField);
         for (int i = 0; i < strCount; i++) {
-            if (namePtr != strAddrs[i]) {
+            if (namePtr != strPtr[i]) {
                 continue;
             }
             if (!ZYAddrReadable(namePtr, 256)) {
